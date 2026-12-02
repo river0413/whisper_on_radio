@@ -1,10 +1,12 @@
 """Step 3: Ollama Hy-MT translation of Japanese SRT -> Chinese draft SRT."""
 import argparse
+import hashlib
 import json
 import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from urllib.parse import urlparse
@@ -27,6 +29,7 @@ _MAX_NUM_CTX = 2047
 _OLLAMA_STARTUP_TIMEOUT = 60
 _MAX_TRANSLATION_GROUP = 40
 _OUTPUT_CONTEXT_RESERVE = 64
+_OLLAMA_REQUEST_ATTEMPTS = 3
 
 _TRANSLATION_SYSTEM_PROMPT = (
     "你是专业日语到简体中文的字幕翻译员。只输出译文，不要解释或复述原文；"
@@ -162,6 +165,50 @@ def ensure_ollama(host):
     raise RuntimeError(f"Ollama 服务启动超时（{_OLLAMA_STARTUP_TIMEOUT} 秒）: {host}")
 
 
+def _post_ollama(url, payload):
+    for attempt in range(_OLLAMA_REQUEST_ATTEMPTS):
+        try:
+            response = requests.post(url, json=payload, timeout=600)
+            response.raise_for_status()
+            return response
+        except requests.RequestException as exc:
+            response = exc.response
+            status = response.status_code if response is not None else None
+            retryable = isinstance(exc, (requests.ConnectionError, requests.Timeout)) \
+                or status in (429, 500, 502, 503, 504)
+            detail = response.text[:1000].strip() if response is not None else ""
+            message = f"{exc}" + (f"；Ollama 返回: {detail}" if detail else "")
+            # 重复上限是确定性失败，原样重试只会浪费时间
+            if _is_repeat_limit(detail):
+                raise RuntimeError(message) from exc
+            if not retryable or attempt == _OLLAMA_REQUEST_ATTEMPTS - 1:
+                raise RuntimeError(message) from exc
+            delay = 2 ** (attempt + 1)
+            print(f"警告：Ollama 请求失败（{message}），{delay} 秒后重试 "
+                  f"({attempt + 1}/{_OLLAMA_REQUEST_ATTEMPTS - 1})",
+                  file=sys.stderr)
+            time.sleep(delay)
+
+
+def _is_repeat_limit(error):
+    return "repeat limit" in str(error).lower()
+
+
+def _write_checkpoint(path, fingerprint, translations):
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=path.parent,
+                prefix=path.name + ".", suffix=".tmp", delete=False) as handle:
+            temp_path = Path(handle.name)
+            json.dump({"version": 1, "fingerprint": fingerprint,
+                       "translations": translations}, handle, ensure_ascii=False)
+        os.replace(temp_path, path)
+    finally:
+        if temp_path is not None and temp_path.exists():
+            temp_path.unlink()
+
+
 def ollama_translate(batch, host, model, start_number=1, terms=None,
                      reference_text="", num_ctx=_DEFAULT_NUM_CTX,
                      max_input_tokens=_DEFAULT_MAX_INPUT_TOKENS):
@@ -176,34 +223,51 @@ def ollama_translate(batch, host, model, start_number=1, terms=None,
     groups = _token_limited_groups(
         batch, start_number, terms, system_prompt,
         max_input_tokens, num_ctx)
+    def make_request(numbers, user_prompt, context_tokens, repeat_penalty=1.05):
+        r = _post_ollama(f"{host}/api/chat", {
+            "model": model, "stream": False, "think": False,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            "options": {
+                "top_k": 20,
+                "top_p": 0.6,
+                "temperature": 0.7,
+                "repeat_penalty": repeat_penalty,
+                "num_ctx": context_tokens,
+            }})
+        return r.json()["message"]["content"]
+
+    def translate_block(block_start, block):
+        numbers = list(range(block_start, block_start + len(block)))
+
+        def request(requested, repeat_penalty=1.05):
+            user_prompt, _, context_tokens = _translation_request_estimate(
+                block, requested, block_start, terms, system_prompt)
+            return make_request(requested, user_prompt, context_tokens,
+                                repeat_penalty)
+
+        try:
+            return complete_numbers(numbers, request, "翻译")
+        except RuntimeError as exc:
+            if not _is_repeat_limit(exc):
+                raise
+            if len(block) > 1:
+                middle = len(block) // 2
+                print(f"警告：字幕编号 {numbers[0]}–{numbers[-1]} 触发重复上限，"
+                      "拆分为两批重试", file=sys.stderr)
+                return (translate_block(block_start, block[:middle])
+                        + translate_block(block_start + middle, block[middle:]))
+            print(f"警告：字幕编号 {numbers[0]} 仍触发重复上限，"
+                  "提高 repeat_penalty 后重试", file=sys.stderr)
+            return complete_numbers(
+                numbers, lambda requested: request(requested, 1.3), "翻译")
+
     for first_number, group in tqdm(
             groups, total=len(groups), desc="混元翻译", unit="组",
             leave=False, file=sys.stderr):
-        numbers = list(range(first_number, first_number + len(group)))
-
-        def request(numbers):
-            user_prompt, _, context_tokens = _translation_request_estimate(
-                group, numbers, first_number, terms, system_prompt)
-            return make_request(numbers, user_prompt, context_tokens)
-
-        def make_request(numbers, user_prompt, context_tokens):
-            r = requests.post(f"{host}/api/chat", json={
-                "model": model, "stream": False, "think": False,
-                "messages": [
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_prompt},
-                ],
-                "options": {
-                    "top_k": 20,
-                    "top_p": 0.6,
-                    "temperature": 0.7,
-                    "repeat_penalty": 1.05,
-                    "num_ctx": context_tokens,
-                }}, timeout=600)
-            r.raise_for_status()
-            return r.json()["message"]["content"]
-
-        translations.extend(complete_numbers(numbers, request, "翻译"))
+        translations.extend(translate_block(first_number, group))
     return translations
 
 
@@ -240,7 +304,8 @@ def main(argv=None):
     src = Path(args.srt)
     if not src.is_file():
         fail(f"找不到 SRT: {src}")
-    cues = parse_srt(src.read_text(encoding="utf-8"))
+    source_text = src.read_text(encoding="utf-8")
+    cues = parse_srt(source_text)
     if not cues:
         fail("SRT 中没有字幕")
 
@@ -271,34 +336,62 @@ def main(argv=None):
         if not reference_text:
             fail(f"Hy-MT 参考文档为空: {reference_path}")
 
+    if args.output:
+        out = Path(args.output)
+    else:
+        stem = src.name[:-len(".ja.srt")] if src.name.endswith(".ja.srt") else src.stem
+        out = src.with_name(stem + ".zh.srt")
+    checkpoint = out.with_name(out.name + ".translation-checkpoint.json")
+    fingerprint = hashlib.sha256(json.dumps({
+        "source": source_text, "model": args.ollama_model,
+        "host": args.ollama_host, "terms": terms, "reference": reference_text,
+        "num_ctx": args.num_ctx, "max_input_tokens": args.max_input_tokens,
+        "system_prompt": _TRANSLATION_SYSTEM_PROMPT,
+    }, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
     translations = []
     n = args.batch_size
     try:
-        ensure_ollama(args.ollama_host)
+        if checkpoint.exists():
+            saved = json.loads(checkpoint.read_text(encoding="utf-8"))
+            if (not isinstance(saved, dict) or saved.get("version") != 1
+                    or saved.get("fingerprint") != fingerprint
+                    or not isinstance(saved.get("translations"), list)
+                    or len(saved["translations"]) > len(cues)
+                    or any(not isinstance(text, str) or not text.strip()
+                           for text in saved["translations"])):
+                raise ValueError(f"翻译进度文件无效或与当前输入/配置不匹配: {checkpoint}；"
+                                 "请检查后移走该文件，或使用其他输出路径")
+            translations = saved["translations"]
+            print(f"从进度文件恢复 {len(translations)}/{len(cues)} 条翻译: {checkpoint}",
+                  file=sys.stderr)
+        if len(translations) < len(cues):
+            ensure_ollama(args.ollama_host)
         with tqdm(total=len(cues), desc="混元翻译", unit="条",
                   file=sys.stderr) as progress:
-            for s in range(0, len(cues), n):
+            progress.update(len(translations))
+            for s in range(len(translations), len(cues), n):
                 ja = [c.text for c in cues[s:s + n]]
                 zh = ollama_translate(
                     ja, args.ollama_host, args.ollama_model,
                     start_number=s + 1, terms=terms,
                     reference_text=reference_text, num_ctx=args.num_ctx,
                     max_input_tokens=args.max_input_tokens)
+                if len(zh) != len(ja) or any(
+                        not isinstance(text, str) or not text.strip() for text in zh):
+                    raise ValueError(f"字幕编号 {s + 1} 起的译文数量或内容无效")
                 translations.extend(zh)
+                _write_checkpoint(checkpoint, fingerprint, translations)
                 progress.update(len(zh))
-    except (requests.RequestException, ValueError, KeyError,
+    except (OSError, UnicodeError, requests.RequestException, ValueError, KeyError,
             json.JSONDecodeError, RuntimeError) as e:
         fail(f"翻译失败: {e}")
 
-    if args.output:
-        out = Path(args.output)
-    else:
-        stem = src.name[:-len(".ja.srt")] if src.name.endswith(".ja.srt") else src.stem
-        out = src.with_name(stem + ".zh.srt")
     write_srt([
         Cue(c.index, c.start, c.end, t, c.avg_logprob)
         for c, t in zip(cues, translations)
     ], out)
+    if checkpoint.exists():
+        checkpoint.unlink()
     print(out)
 
 

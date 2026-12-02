@@ -126,7 +126,10 @@ class Qwen3Runner:
             "-i", str(audio), "-t", f"{crop_end - crop_start:.3f}",
             "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(clip_path),
         ]
-        subprocess.run(command, check=True, capture_output=True, text=True)
+        try:
+            subprocess.run(command, check=True, capture_output=True, text=True)
+        except subprocess.CalledProcessError as exc:
+            raise RuntimeError(f"FFmpeg 音频截取失败: {exc.stderr.strip()}") from exc
         result = self._transcribe(clip_path)
         text = str(getattr(result, "text", "") or "").strip()
         if not text:

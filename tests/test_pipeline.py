@@ -1,6 +1,10 @@
 import importlib.util
+import json
 import math
+import os
 import re
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -53,6 +57,32 @@ def test_merge_mismatch():
 
 def test_format_ts():
     assert format_ts(3661.5) == "01:01:01,500"
+
+
+def test_lyrics_lrc_reference_rebuilds_timed_cues():
+    m = load("04_proofread_srt")
+    lrc = (
+        "[00:02:27]なんもわからーーーーん！（わから〜〜ん…！） / 啥也不懂！\n"
+        "[00:07:39]もう、なんもわからーーーーん！！！！ / 已经什么都不懂！\n"
+    )
+    lines = m.parse_lrc(lrc)
+    source = parse_srt(
+        "1\n00:00:02,000 --> 00:00:10,000\n识别错误\n")
+
+    assert len(lines) == 2
+    assert lines[0].start == pytest.approx(2.27)
+    assert lines[0].japanese.startswith("なんもわから")
+    assert lines[0].chinese == "啥也不懂！"
+
+    cues, drafts = m.lyrics_cues(lines, source)
+    assert [cue.start for cue in cues] == [
+        "00:00:02,270", "00:00:07,390",
+    ]
+    assert [cue.text for cue in cues] == [
+        "なんもわからーーーーん！（わから〜〜ん…！）",
+        "もう、なんもわからーーーーん！！！！",
+    ]
+    assert drafts == ["啥也不懂！", "已经什么都不懂！"]
 
 
 def test_numbered_parse():
@@ -204,6 +234,128 @@ def test_translation_request_contains_only_requested_numbered_rows(monkeypatch):
         "top_k": 20, "top_p": 0.6, "temperature": 0.7,
         "repeat_penalty": 1.05, "num_ctx": expected_context,
     }
+
+
+def test_ollama_retries_server_errors_with_details(monkeypatch, capsys):
+    m = load("03_translate_srt")
+    calls = []
+    sleeps = []
+    response = m.requests.Response()
+    response.status_code = 500
+    response._content = b'{"error":"runner exited"}'
+    response.url = "http://ollama/api/chat"
+
+    def post(*args, **kwargs):
+        calls.append(1)
+        if len(calls) < 3:
+            return response
+        success = m.requests.Response()
+        success.status_code = 200
+        return success
+
+    monkeypatch.setattr(m.requests, "post", post)
+    monkeypatch.setattr(m.time, "sleep", sleeps.append)
+    assert m._post_ollama(response.url, {}).status_code == 200
+    assert len(calls) == 3
+    assert sleeps == [2, 4]
+    assert "runner exited" in capsys.readouterr().err
+
+
+def test_ollama_does_not_retry_nontransient_error(monkeypatch):
+    m = load("03_translate_srt")
+    response = m.requests.Response()
+    response.status_code = 400
+    response._content = b'{"error":"invalid model"}'
+    response.url = "http://ollama/api/chat"
+    calls = []
+    monkeypatch.setattr(m.requests, "post",
+                        lambda *args, **kwargs: calls.append(1) or response)
+    with pytest.raises(RuntimeError, match="invalid model"):
+        m._post_ollama(response.url, {})
+    assert len(calls) == 1
+
+
+def _json_response(m, status, payload):
+    response = m.requests.Response()
+    response.status_code = status
+    response._content = json.dumps(payload).encode("utf-8")
+    response.url = "http://ollama/api/chat"
+    return response
+
+
+def test_repeat_limit_splits_the_group_and_retries_singletons(monkeypatch, capsys):
+    m = load("03_translate_srt")
+    calls = []
+    repeat_error = _json_response(
+        m, 500, {"error": "prediction aborted, token repeat limit reached"})
+
+    def post(url, json, timeout):
+        calls.append(json)
+        if len(calls) == 1:
+            return repeat_error
+        requested = [int(value) for value in
+                     re.findall(r"^(\d+)\t", json["messages"][1]["content"], re.M)]
+        return _json_response(
+            m, 200, {"message": {"content": "\n".join(
+                f"{number}\t译{number}" for number in requested)}})
+
+    monkeypatch.setattr(m.requests, "post", post)
+
+    assert m.ollama_translate(["甲", "乙"], "http://ollama", "model") == [
+        "译1", "译2"]
+    assert len(calls) == 3
+    assert "拆分为两批重试" in capsys.readouterr().err
+
+
+def test_single_caption_repeat_limit_raises_repeat_penalty(monkeypatch):
+    m = load("03_translate_srt")
+    calls = []
+    repeat_error = _json_response(
+        m, 500, {"error": "prediction aborted, token repeat limit reached"})
+
+    def post(url, json, timeout):
+        calls.append(json)
+        if len(calls) == 1:
+            return repeat_error
+        return _json_response(m, 200, {"message": {"content": "1\t译文"}})
+
+    monkeypatch.setattr(m.requests, "post", post)
+
+    assert m.ollama_translate(["甲"], "http://ollama", "model") == ["译文"]
+    assert calls[0]["options"]["repeat_penalty"] == pytest.approx(1.05)
+    assert calls[1]["options"]["repeat_penalty"] == pytest.approx(1.3)
+
+
+def test_translation_resumes_completed_batches_and_rejects_changed_input(
+        tmp_path, monkeypatch):
+    m = load("03_translate_srt")
+    source = tmp_path / "resume.ja.srt"
+    source.write_text(SRT, encoding="utf-8")
+    calls = []
+    monkeypatch.setattr(m, "load_env", lambda: None)
+    monkeypatch.setattr(m, "ensure_ollama", lambda host: None)
+
+    def translate(batch, host, model, **kwargs):
+        calls.append(kwargs["start_number"])
+        if len(calls) == 2:
+            raise RuntimeError("Ollama returned 500")
+        return [f"译文{kwargs['start_number']}"]
+
+    monkeypatch.setattr(m, "ollama_translate", translate)
+    with pytest.raises(SystemExit):
+        m.main([str(source), "--batch-size", "1"])
+    checkpoint = tmp_path / "resume.zh.srt.translation-checkpoint.json"
+    assert json.loads(checkpoint.read_text(encoding="utf-8"))["translations"] == ["译文1"]
+    source.write_text(SRT.replace("ありがとう", "違う"), encoding="utf-8")
+    with pytest.raises(SystemExit):
+        m.main([str(source), "--batch-size", "1"])
+    assert calls == [1, 2]
+    source.write_text(SRT, encoding="utf-8")
+    m.main([str(source), "--batch-size", "1"])
+    assert calls == [1, 2, 2]
+    assert [cue.text for cue in parse_srt(
+        (tmp_path / "resume.zh.srt").read_text(encoding="utf-8"))] == ["译文1", "译文2"]
+    assert not checkpoint.exists()
 
 
 def test_translation_request_injects_json_terminology(monkeypatch):
@@ -371,6 +523,102 @@ def test_short_transcription_duration_boundary_is_one_second():
 
     assert [cue.text for cue in cues] == ["短い", "少し長い"]
     assert short_indices == {1}
+
+
+def test_fsm_gives_every_segment_one_terminal_state():
+    fsm = load("transcribe_fsm")
+    segments = [
+        _transcription_segment(0, 1.0, ""),
+        _transcription_segment(1.0, 2.0, "あ" * 10, compression_ratio=3.0),
+        _transcription_segment(2.0, 3.0, "提供です", no_speech_prob=0.5),
+        _transcription_segment(3.0, 3.5, "短い", no_speech_prob=0.7,
+                               avg_logprob=-2.0),
+        _transcription_segment(4.0, 6.0, "通常の台詞"),
+    ]
+
+    decisions = [fsm.classify(segment) for segment in segments]
+
+    assert [decision.state for decision in decisions] == [
+        fsm.DROP_NOISE, fsm.DROP_NOISE, fsm.DROP_NOISE,
+        fsm.DROP_NOISE, fsm.ACCEPT,
+    ]
+    assert all(decision.state in fsm.TERMINAL_STATES for decision in decisions)
+    assert all(decision.reason for decision in decisions)
+    assert [decision.reason for decision in decisions] == [
+        "empty_text", "repetition", "hallucination_phrase",
+        "short_low_confidence", "accepted",
+    ]
+
+
+def test_fsm_flags_low_confidence_without_dropping_the_cue():
+    fsm = load("transcribe_fsm")
+    decision = fsm.classify(
+        _transcription_segment(0, 3.0, "低置信度", avg_logprob=math.log(0.85)))
+
+    assert decision.state == fsm.ACCEPT
+    assert decision.low_confidence is True
+
+
+def test_fsm_music_state_is_opt_in_and_keeps_default_output_unchanged():
+    fsm = load("transcribe_fsm")
+    song = _transcription_segment(0, 10.0, "歌詞のような文", no_speech_prob=0.9)
+
+    assert fsm.classify(song).state == fsm.ACCEPT
+    dropped = fsm.classify(song, fsm.Policy(enable_music=True))
+    assert dropped.state == fsm.DROP_MUSIC
+    assert dropped.reason == "music"
+
+
+def test_transcription_trace_records_dropped_and_accepted_segments(tmp_path):
+    m = load("02_transcribe_srt")
+    trace = tmp_path / "asr.jsonl"
+
+    cues, _ = m._prepare_transcription_segments(
+        [
+            _transcription_segment(0, 1.0, "あ" * 10, compression_ratio=3.0),
+            _transcription_segment(1.0, 3.0, "通常の台詞"),
+        ],
+        trace_path=trace,
+    )
+
+    records = [json.loads(line) for line in
+               trace.read_text(encoding="utf-8").splitlines()]
+    assert [cue.text for cue in cues] == ["通常の台詞"]
+    assert [(r["state"], r["reason"]) for r in records] == [
+        ("DROP_NOISE", "repetition"), ("ACCEPT", "accepted"),
+    ]
+    assert records[1]["text"] == "通常の台詞"
+
+
+def test_whisper_main_drops_music_when_enabled(monkeypatch, tmp_path):
+    m = load("02_transcribe_srt")
+    audio = tmp_path / "input.wav"
+    audio.touch()
+
+    class WhisperModel:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def transcribe(self, *args, **kwargs):
+            return [
+                _transcription_segment(0.0, 10.0, "歌詞のような文",
+                                       no_speech_prob=0.9),
+                _transcription_segment(10.0, 12.0, "通常の台詞"),
+            ], SimpleNamespace(duration=12.0)
+
+    monkeypatch.setattr(m, "load_env", lambda: None)
+    monkeypatch.delenv("WHISPER_DROP_MUSIC", raising=False)
+    monkeypatch.setitem(sys.modules, "faster_whisper",
+                        SimpleNamespace(WhisperModel=WhisperModel))
+    monkeypatch.setattr(
+        m, "_load_qwen_backend",
+        lambda: pytest.fail("music test must not load the Qwen backend"),
+    )
+
+    m.main([str(audio), "--drop-music", "--no-qwen-assist"])
+
+    output = parse_srt((tmp_path / "input.ja.srt").read_text(encoding="utf-8"))
+    assert [cue.text for cue in output] == ["通常の台詞"]
 
 
 def test_short_transcription_merges_with_neighbors_on_both_sides():
@@ -740,6 +988,77 @@ def test_qwen_assist_warns_and_keeps_whisper_if_inference_fails(
     error = capsys.readouterr().err
     assert "警告" in error
     assert "保留 Whisper 原文" in error
+
+
+def _prepare_run_all_workspace(tmp_path):
+    root = SCRIPTS.parent
+    shutil.copyfile(root / "run_all.ps1", tmp_path / "run_all.ps1")
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    script = (
+        "import json, os, sys\n"
+        "from pathlib import Path\n"
+        "p = Path(__file__).parent.parent / 'calls.jsonl'\n"
+        "with p.open('a', encoding='utf-8') as f:\n"
+        "    f.write(json.dumps([Path(__file__).name, sys.executable, "
+        "os.getenv('HF_HUB_OFFLINE'), sys.argv[1:]]) + '\\n')\n"
+        "if Path(__file__).name.startswith('01_'): print('audio.wav')\n"
+        "if Path(__file__).name.startswith('02_'): print('audio.ja.srt')\n"
+        "if Path(__file__).name.startswith('03_'): print('audio.zh.srt')\n"
+    )
+    for name in ("01_get_audio.py", "02_transcribe_srt.py",
+                 "03_translate_srt.py", "04_proofread_srt.py"):
+        (scripts / name).write_text(script, encoding="utf-8")
+    return tmp_path / "run_all.ps1"
+
+
+@pytest.mark.parametrize("backend", ["whisper", "qwen3"])
+def test_run_all_routes_python_and_offline_settings(tmp_path, backend):
+    powershell = shutil.which("powershell") or shutil.which("pwsh")
+    if not powershell:
+        pytest.skip("PowerShell is required")
+    script = _prepare_run_all_workspace(tmp_path)
+    result = subprocess.run(
+        [powershell, "-NoProfile", "-File", str(script),
+         "-Audio", "input.wav", "-AsrBackend", backend, "-MainPython",
+         sys.executable, "-QwenPython", sys.executable, "-OfflineQwen"],
+        capture_output=True, text=True, encoding="utf-8", errors="replace")
+    assert result.returncode == 0, result.stderr
+    calls = [json.loads(line) for line in
+             (tmp_path / "calls.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert len(calls) == 4
+    assert calls[1][2] == "1"
+    assert calls[1][3] == ["audio.wav", "--backend", backend]
+    assert calls[2][2] is None
+    assert all(Path(call[1]).resolve() == Path(sys.executable).resolve()
+               for call in calls)
+
+
+def test_run_all_reads_python_paths_from_dotenv(tmp_path):
+    powershell = shutil.which("powershell") or shutil.which("pwsh")
+    if not powershell:
+        pytest.skip("PowerShell is required")
+    script = _prepare_run_all_workspace(tmp_path)
+    (tmp_path / ".env").write_text(
+        "MAIN_PYTHON=main-python.exe\nQWEN_PYTHON=qwen-python.exe\n",
+        encoding="utf-8")
+    # load_env() from earlier tests can leak the project values into os.environ,
+    # and environment variables intentionally outrank .env.
+    env = {key: value for key, value in os.environ.items()
+           if key not in ("MAIN_PYTHON", "QWEN_PYTHON")}
+    missing = subprocess.run(
+        [powershell, "-NoProfile", "-File", str(script), "-Audio", "input.wav"],
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+        env=env)
+    assert missing.returncode != 0
+    assert "main-python.exe" in (missing.stdout + missing.stderr)
+    missing = subprocess.run(
+        [powershell, "-NoProfile", "-File", str(script), "-Audio", "input.wav",
+         "-AsrBackend", "qwen3", "-MainPython", sys.executable],
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+        env=env)
+    assert missing.returncode != 0
+    assert "qwen-python.exe" in (missing.stdout + missing.stderr)
 
 
 def test_whisper_mode_defaults_to_qwen_assist_at_equivalent_85_percent(

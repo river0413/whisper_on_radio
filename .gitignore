@@ -12,6 +12,8 @@ docs/
 *.m4a
 *.flac
 *.ogg
+*.translation-checkpoint.json
+*.translation-checkpoint.json.*.tmp
 
 # Python and editor caches
 __pycache__/

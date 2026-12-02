@@ -4,25 +4,18 @@ import importlib.util
 import math
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 from tqdm import tqdm
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import transcribe_fsm  # noqa: E402
+import transcribe_separation  # noqa: E402
 from common import Cue, ROOT, env, fail, format_ts, load_env, write_srt  # noqa: E402
 
 MAX_CUE_DURATION = 5.0
 DEFAULT_QWEN_ASSIST_THRESHOLD = math.log(0.85)
-SHORT_CUE_DURATION = 1.0
 SHORT_CUE_MAX_GAP = 0.3
-MAX_COMPRESSION_RATIO = 2.4
-HALLUCINATION_NO_SPEECH_THRESHOLD = 0.3
-SHORT_CUE_NO_SPEECH_THRESHOLD = 0.6
-SHORT_CUE_AVG_LOGPROB_THRESHOLD = -1.0
-HALLUCINATION_PHRASES = (
-    "ご視聴ありがとうございました",
-    "チャンネル登録",
-    "提供",
-)
 
 
 def _timestamp_seconds(value):
@@ -68,37 +61,25 @@ def _split_long_cue(cue, max_duration):
     return result
 
 
-def _prepare_transcription_segments(segments):
-    """Filter suspicious Whisper segments and mark trustworthy short cues."""
+def _prepare_transcription_segments(segments, policy=None, trace_path=None):
+    """Run each Whisper segment through the decision state machine."""
+    policy = policy or transcribe_fsm.Policy()
     cues = []
     short_cue_indices = set()
+    trace = []
     for segment in segments:
-        text = segment.text.strip()
-        if not text:
+        decision = transcribe_fsm.classify(segment, policy)
+        trace.append(transcribe_fsm.trace_record(len(trace) + 1, decision))
+        if not decision.accepted and decision.state != transcribe_fsm.VOCAL_SEPARATION:
             continue
-        if segment.compression_ratio > MAX_COMPRESSION_RATIO:
-            continue
-        if (segment.no_speech_prob > HALLUCINATION_NO_SPEECH_THRESHOLD
-                and any(phrase in text for phrase in HALLUCINATION_PHRASES)):
-            continue
-
-        duration = segment.end - segment.start
-        is_short = duration <= SHORT_CUE_DURATION
-        if (is_short
-                and segment.no_speech_prob > SHORT_CUE_NO_SPEECH_THRESHOLD
-                and segment.avg_logprob < SHORT_CUE_AVG_LOGPROB_THRESHOLD):
-            continue
-
-        avg_logprob = getattr(segment, "avg_logprob", None)
-        if avg_logprob is not None:
-            avg_logprob = float(avg_logprob)
-            if not math.isfinite(avg_logprob):
-                avg_logprob = None
-        cue = Cue(len(cues) + 1, format_ts(segment.start),
-                  format_ts(segment.end), text, avg_logprob)
+        features = decision.features
+        cue = Cue(len(cues) + 1, format_ts(features.start),
+                  format_ts(features.end), features.text, features.avg_logprob)
         cues.append(cue)
-        if is_short:
+        if decision.short:
             short_cue_indices.add(cue.index)
+    if trace_path:
+        transcribe_fsm.write_trace(trace, trace_path)
     return cues, short_cue_indices
 
 
@@ -176,6 +157,66 @@ def _transcribe_qwen(args, audio):
         args, audio, _merge_sentence_cues)
 
 
+def _apply_vocal_separation(model, audio, segments, args):
+    """Cut a 5-minute window, separate vocals with BS-RoFormer, and re-transcribe."""
+    windows = transcribe_separation.windows_for_segments(
+        segments, start=args.separation_start,
+        window=args.separation_window)
+    if not windows:
+        print("未找到低置信片段，跳过 BS-RoFormer 人声分离", file=sys.stderr)
+        return segments
+
+    start, duration = windows[0]
+    output_dir = (Path(args.separation_output_dir).resolve()
+                  if args.separation_output_dir
+                  else ROOT / "work" / "vocal-separation")
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    clip = output_dir / f"{audio.stem}-{start:.3f}-{duration:.3f}.wav"
+    transcribe_separation.ffmpeg_cut(audio, start, duration, clip)
+    vocals = transcribe_separation.separate_window(
+        clip, output_dir / "separated",
+        separation_python=args.separation_python)
+    print(f"BS-RoFormer 分离结果: {vocals}", file=sys.stderr)
+
+    separated_segments, _ = model.transcribe(
+        str(vocals),
+        language="ja",
+        beam_size=5,
+        vad_filter=True,
+        vad_parameters={"min_silence_duration_ms": args.vad_min_silence},
+        condition_on_previous_text=False,
+    )
+    offset_segments = []
+    for segment in separated_segments:
+        offset_segments.append(SimpleNamespace(
+            start=float(segment.start) + start,
+            end=float(segment.end) + start,
+            text=getattr(segment, "text", "").strip(),
+            avg_logprob=getattr(segment, "avg_logprob", None),
+            no_speech_prob=getattr(segment, "no_speech_prob", 0.0),
+            compression_ratio=getattr(segment, "compression_ratio", 1.0),
+            repair={"source": "bs_roformer", "window_start": start,
+                    "window_duration": duration,
+                    "vocals": str(vocals)},
+        ))
+
+    end = start + duration
+    outside = [
+        segment for segment in segments
+        if float(segment.end) <= start or float(segment.start) >= end
+    ]
+    replaced = sorted(outside + offset_segments,
+                      key=lambda segment: float(segment.start))
+    manifest = transcribe_separation.build_manifest(
+        clip, vocals, start, duration,
+        "low_confidence_vocal_separation",
+        output_dir / f"{audio.stem}-{start:.3f}-separation.json",
+    )
+    print(f"人声分离窗口已合并，清单: {manifest}", file=sys.stderr)
+    return replaced
+
+
 def main(argv=None):
     load_env()
     p = argparse.ArgumentParser(description="本地模型转录日语 -> 日文 SRT")
@@ -227,6 +268,40 @@ def main(argv=None):
                    help="合并同一句字幕允许的最大片段间隔秒数（默认 1.0）")
     p.add_argument("--max-duration", type=float,
                    help="仅转录音频开头指定秒数；用于短样本评估")
+    music_setting = env("WHISPER_DROP_MUSIC", "0").strip().lower()
+    p.add_argument("--drop-music", action=argparse.BooleanOptionalAction,
+                   default=music_setting not in ("0", "false", "no", "off"),
+                   help="把疑似歌曲/无语音片段判为 DROP_MUSIC 并不输出字幕")
+    p.add_argument("--asr-trace",
+                   help="将每个片段的判定状态与特征写入 JSONL")
+    retry_setting = env("WHISPER_RETRY_ATTEMPTS", "0").strip()
+    p.add_argument("--retry-low-confidence", type=int, default=int(retry_setting),
+                   metavar="N",
+                   help="对低置信片段做 N 次额外解码尝试并择优替换（默认 0 关闭）")
+    p.add_argument("--retry-threshold", type=float,
+                   default=float(env("WHISPER_RETRY_THRESHOLD",
+                                     str(DEFAULT_QWEN_ASSIST_THRESHOLD))),
+                   help="avg_logprob 低于或等于该值时触发重试（默认等效 0.85）")
+    p.add_argument("--retry-min-gain", type=float,
+                   default=float(env("WHISPER_RETRY_MIN_GAIN", "0.02")),
+                   help="候选片段的 avg_logprob 至少要比原片段高多少才替换")
+    p.add_argument("--retry-padding", type=float,
+                   default=float(env("WHISPER_RETRY_PADDING", "0.35")),
+                   help="重试时向片段两端扩展的秒数，避免切断首尾音")
+    p.add_argument("--separate-low-confidence", action="store_true",
+                   help="对低置信片段所在窗口运行 FFmpeg + BS-RoFormer 人声分离重转录")
+    p.add_argument("--separation-start", type=float,
+                   help="人声分离窗口起点秒数；默认取首个低置信片段起点")
+    p.add_argument("--separation-window", type=float,
+                   default=float(env("WHISPER_VOCAL_WINDOW", "300")),
+                   help="人声分离窗口长度秒数（默认 300）")
+    p.add_argument("--separation-output-dir",
+                   default=env("WHISPER_VOCAL_OUTPUT", ""),
+                   help="BS-RoFormer 分离结果目录（默认 work/vocal-separation）")
+    p.add_argument("--separation-python",
+                   default=env("VOCAL_SEPARATION_PYTHON",
+                              r"D:\audio\.venv\Scripts\python.exe"),
+                   help="运行 BS-RoFormer 的 Python 环境解释器")
     args = p.parse_args(argv)
     if args.backend not in ("whisper", "qwen3"):
         fail(f"不支持的 ASR 后端: {args.backend}")
@@ -239,6 +314,20 @@ def main(argv=None):
         fail("--qwen-max-new-tokens 必须大于 0")
     if not math.isfinite(args.qwen_assist_threshold):
         fail("--qwen-assist-threshold 必须是有限数字")
+    if args.retry_low_confidence < 0:
+        fail("--retry-low-confidence 不能小于 0")
+    if not math.isfinite(args.retry_threshold):
+        fail("--retry-threshold 必须是有限数字")
+    if not math.isfinite(args.retry_min_gain) or args.retry_min_gain < 0:
+        fail("--retry-min-gain 必须是有限且不小于 0 的数字")
+    if not math.isfinite(args.retry_padding) or args.retry_padding < 0:
+        fail("--retry-padding 必须是有限且不小于 0 的数字")
+    if not math.isfinite(args.separation_window) or args.separation_window <= 0:
+        fail("--separation-window 必须是有限且大于 0 的秒数")
+    if args.separation_start is not None and (
+            not math.isfinite(args.separation_start)
+            or args.separation_start < 0):
+        fail("--separation-start 必须是有限且不小于 0 的秒数")
 
     audio = Path(args.audio)
     if not audio.is_file():
@@ -291,11 +380,29 @@ def main(argv=None):
                 progress.set_postfix_str(f"{len(transcription_segments)} 个片段")
             if progress_duration and progress.n < progress_duration:
                 progress.update(progress_duration - progress.n)
+        if args.retry_low_confidence > 0:
+            repair_policy = transcribe_repair.RepairPolicy(
+                threshold=args.retry_threshold,
+                min_gain=args.retry_min_gain,
+                padding=args.retry_padding,
+            )
+            transcription_segments, repair_report = \
+                transcribe_repair.repair_segments(
+                    model, audio, transcription_segments, repair_policy,
+                    attempts=args.retry_low_confidence)
+            transcribe_repair.print_report(repair_report)
+        if args.separate_low_confidence:
+            transcription_segments = _apply_vocal_separation(
+                model, audio, transcription_segments, args)
         if args.qwen_assist:
             transcription_segments = _load_qwen_backend().assist_low_confidence(
                 args, audio, transcription_segments, args.qwen_assist_threshold)
+        policy = transcribe_fsm.Policy(
+            enable_music=args.drop_music,
+            enable_vocal_separation=args.separate_low_confidence,
+        )
         cues, short_cue_indices = _prepare_transcription_segments(
-            transcription_segments)
+            transcription_segments, policy, args.asr_trace)
         return _merge_sentence_cues(
             cues, max_gap=args.sentence_gap,
             short_cue_indices=short_cue_indices)

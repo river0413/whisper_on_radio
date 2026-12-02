@@ -3,9 +3,13 @@
     [string]$PromptFile,
     [string]$TermsFile,
     [string]$ReferenceFile,
+    [string]$LyricsReferenceFile,
     [string]$ProofreadThinking,
     [ValidateSet("whisper", "qwen3")][string]$AsrBackend,
-    [switch]$NoQwenAssist
+    [switch]$NoQwenAssist,
+    [string]$MainPython,
+    [string]$QwenPython,
+    [switch]$OfflineQwen
 )
 $ErrorActionPreference = "Stop"
 $root = $PSScriptRoot
@@ -25,6 +29,20 @@ function Get-DotEnvValue([string]$Name) {
     }
     return $null
 }
+
+# 解释器优先级：命令行参数 > 当前环境变量 > .env > 默认路径
+function Resolve-Python([string]$Explicit, [string]$Name, [string]$Default) {
+    if ($Explicit) { return $Explicit }
+    $value = [Environment]::GetEnvironmentVariable($Name)
+    if (-not $value) { $value = Get-DotEnvValue $Name }
+    if (-not $value) { return $Default }
+    return $value
+}
+
+$MainPython = Resolve-Python $MainPython 'MAIN_PYTHON' `
+    'G:\Python\venv-whisper-radio\Scripts\python.exe'
+$QwenPython = Resolve-Python $QwenPython 'QWEN_PYTHON' `
+    'G:\Python\venv-qwen-asr\Scripts\python.exe'
 
 # 推理默认开启（推理 token 计入 PROOFREAD_MAX_TOKENS，默认 384k）；
 # 可用 -ProofreadThinking disabled 或环境变量 / .env 的 PROOFREAD_THINKING 关闭。
@@ -53,7 +71,14 @@ if ($ReferenceFile -and -not (Test-Path $ReferenceFile)) {
     Write-Error "找不到 Hy-MT 参考文档: $ReferenceFile"
     exit 1
 }
-$wav = python "$root\scripts\01_get_audio.py" $Audio
+if ($LyricsReferenceFile -and -not (Test-Path $LyricsReferenceFile)) {
+    Write-Error "找不到歌词参考文件: $LyricsReferenceFile"
+    exit 1
+}
+if (-not (Test-Path -LiteralPath $MainPython -PathType Leaf)) {
+    throw "找不到主环境 Python: $MainPython。请先运行 .\setup_environments.ps1，或在 .env 中设置 MAIN_PYTHON，或使用 -MainPython 指定路径。"
+}
+$wav = & $MainPython "$root\scripts\01_get_audio.py" $Audio
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
 $resolvedAsrBackend = $AsrBackend
 if (-not $resolvedAsrBackend) { $resolvedAsrBackend = $env:ASR_BACKEND }
@@ -61,8 +86,27 @@ if (-not $resolvedAsrBackend) { $resolvedAsrBackend = Get-DotEnvValue 'ASR_BACKE
 if (-not $resolvedAsrBackend) { $resolvedAsrBackend = 'whisper' }
 $transcriptionArgs = @($wav, "--backend", $resolvedAsrBackend)
 if ($NoQwenAssist) { $transcriptionArgs += "--no-qwen-assist" }
-$ja = python "$root\scripts\02_transcribe_srt.py" @transcriptionArgs
-if ($LASTEXITCODE) { exit $LASTEXITCODE }
+# Whisper 在主环境运行，Qwen3 后端在独立环境运行；两者不互相导入对方的依赖
+$transcribePython = $MainPython
+if ($resolvedAsrBackend -eq 'qwen3') {
+    if (-not (Test-Path -LiteralPath $QwenPython -PathType Leaf)) {
+        throw "找不到 Qwen 环境 Python: $QwenPython。请先运行 .\setup_environments.ps1，或在 .env 中设置 QWEN_PYTHON，或使用 -QwenPython 指定路径。"
+    }
+    $transcribePython = $QwenPython
+}
+$previousOffline = $env:HF_HUB_OFFLINE
+try {
+    if ($OfflineQwen) { $env:HF_HUB_OFFLINE = '1' }
+    $ja = & $transcribePython "$root\scripts\02_transcribe_srt.py" @transcriptionArgs
+    $transcribeExitCode = $LASTEXITCODE
+} finally {
+    if ($null -eq $previousOffline) {
+        Remove-Item Env:\HF_HUB_OFFLINE -ErrorAction SilentlyContinue
+    } else {
+        $env:HF_HUB_OFFLINE = $previousOffline
+    }
+}
+if ($transcribeExitCode) { exit $transcribeExitCode }
 $translationArgs = @($ja)
 if ($TermsFile) {
     $translationArgs += @("--terms-file", $TermsFile)
@@ -70,7 +114,7 @@ if ($TermsFile) {
 if ($ReferenceFile) {
     $translationArgs += @("--reference-file", $ReferenceFile)
 }
-$zh = python "$root\scripts\03_translate_srt.py" @translationArgs
+$zh = & $MainPython "$root\scripts\03_translate_srt.py" @translationArgs
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
 $proofreadArgs = @($ja, "--zh-srt", $zh, "--proofread-thinking", $ProofreadThinking)
 if ($ReferenceFile) {
@@ -82,5 +126,8 @@ if ($PromptFile) {
 if ($TermsFile) {
     $proofreadArgs += @("--terms-file", $TermsFile)
 }
-python "$root\scripts\04_proofread_srt.py" @proofreadArgs
+if ($LyricsReferenceFile) {
+    $proofreadArgs += @("--lyrics-reference", $LyricsReferenceFile)
+}
+& $MainPython "$root\scripts\04_proofread_srt.py" @proofreadArgs
 exit $LASTEXITCODE

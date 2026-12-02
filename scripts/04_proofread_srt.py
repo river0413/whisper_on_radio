@@ -13,7 +13,7 @@ from tqdm import tqdm
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from common import (Cue, complete_numbers, env, fail, load_env,  # noqa: E402
-                    merge_bilingual, parse_srt, write_srt)
+                    format_ts, merge_bilingual, parse_srt, write_srt)
 
 _PROOFREAD_SYSTEM_PROMPT = (
     "你是日语广播字幕校对员。根据日文原文校对中文初译，确保准确、自然、适合字幕阅读，"
@@ -49,6 +49,13 @@ class _ProofreadRow:
     japanese: str
     chinese: str
     deleted: bool = False
+
+
+@dataclass(frozen=True)
+class _LyricsLine:
+    start: float
+    japanese: str
+    chinese: str
 
 
 class _TokenUsage:
@@ -667,6 +674,57 @@ def _wrap_long_subtitle_lines(cues, max_chars=MAX_SUBTITLE_LINE_LENGTH):
     return wrapped
 
 
+_LRC_TIMESTAMP = re.compile(
+    r"\[(\d{1,3}):(\d{1,2})(?:[:.](\d{1,3}))?\]")
+
+
+def parse_lrc(text):
+    """Parse timestamped enhanced LRC lines; ignore metadata JSON and header text."""
+    lines = []
+    for raw_line in text.lstrip("\ufeff").splitlines():
+        match = _LRC_TIMESTAMP.search(raw_line)
+        if not match:
+            continue
+        minutes = int(match.group(1))
+        seconds = int(match.group(2))
+        fraction = match.group(3)
+        if fraction:
+            fraction_value = int(fraction) / (10 ** len(fraction))
+        else:
+            fraction_value = 0.0
+        start = minutes * 60 + seconds + fraction_value
+        body = raw_line[match.end():].strip()
+        if not body:
+            continue
+        japanese, separator, chinese = body.partition(" / ")
+        japanese = japanese.strip()
+        chinese = chinese.strip() if separator else ""
+        if japanese:
+            lines.append(_LyricsLine(start, japanese, chinese))
+    return sorted(lines, key=lambda line: line.start)
+
+
+def lyrics_cues(lines, source_cues):
+    """Convert timed LRC lines into subtitle cues using the source SRT duration."""
+    if not lines:
+        return [], []
+    source_end = max(
+        (_timestamp_seconds(cue.end) for cue in source_cues),
+        default=0.0,
+    )
+    cues = []
+    translations = []
+    for index, line in enumerate(lines, 1):
+        following = lines[index].start if index < len(lines) else source_end
+        end = max(line.start + 0.5, following - 0.01)
+        if index == len(lines):
+            end = max(line.start + 0.5, source_end)
+        cues.append(Cue(index, format_ts(line.start), format_ts(end),
+                        line.japanese))
+        translations.append(line.chinese)
+    return cues, translations
+
+
 def main(argv=None):
     load_env()
     p = argparse.ArgumentParser(
@@ -706,6 +764,8 @@ def main(argv=None):
                    help="术语对照 JSON 文件（也用于检测初译中的术语不一致）")
     p.add_argument("--reference-file",
                    help="节目/人物背景 Markdown（UTF-8），用于全量校对时核对人名地名")
+    p.add_argument("--lyrics-reference",
+                   help="带日文和中文歌词的 LRC 文件；重建歌词字幕时间轴")
     p.add_argument("--no-merge-short", action="store_true",
                    help="不合并相邻的短字幕句子")
     p.add_argument("--short-cue-chars", type=int, default=12,
@@ -764,18 +824,31 @@ def main(argv=None):
     cues = parse_srt(src.read_text(encoding="utf-8"))
     if not cues:
         fail("SRT 中没有字幕")
+    lyrics_cue_lines = []
+    if args.lyrics_reference:
+        lyrics_path = Path(args.lyrics_reference)
+        if not lyrics_path.is_file():
+            fail(f"找不到歌词参考文件: {lyrics_path}")
+        lyrics_cue_lines = parse_lrc(
+            lyrics_path.read_text(encoding="utf-8"))
+        if not lyrics_cue_lines:
+            fail(f"LRC 中没有可识别的带时间戳歌词行: {lyrics_path}")
+        cues, lrc_drafts = lyrics_cues(lyrics_cue_lines, cues)
     token_usage = None if args.no_token_usage else _TokenUsage()
     proofreading = bool(args.zh_srt)
     try:
         japanese = [cue.text for cue in cues]
         romaji = [_romanize_japanese(text) for text in japanese]
         if proofreading:
-            zh_path = Path(args.zh_srt)
-            if not zh_path.is_file():
-                fail(f"找不到中文初译 SRT: {zh_path}")
-            drafts = [c.text for c in parse_srt(zh_path.read_text(encoding="utf-8"))]
-            if len(drafts) != len(cues):
-                fail(f"中文初译条数 ({len(drafts)}) 与日文字幕条数 ({len(cues)}) 不一致")
+            if args.lyrics_reference:
+                drafts = lrc_drafts
+            else:
+                zh_path = Path(args.zh_srt)
+                if not zh_path.is_file():
+                    fail(f"找不到中文初译 SRT: {zh_path}")
+                drafts = [c.text for c in parse_srt(zh_path.read_text(encoding="utf-8"))]
+                if len(drafts) != len(cues):
+                    fail(f"中文初译条数 ({len(drafts)}) 与日文字幕条数 ({len(cues)}) 不一致")
             if args.suspects_only:
                 confidence_scores = [cue.avg_logprob for cue in cues]
                 flags = _quality_gate(
@@ -822,7 +895,7 @@ def main(argv=None):
         token_usage.report()
 
     out = Path(args.output) if args.output else src.with_name(stem + ".zh-ja.srt")
-    if args.no_merge_short:
+    if args.lyrics_reference or args.no_merge_short:
         output_cues = merge_bilingual(source_cues, translations)
     else:
         output_cues = _merge_short_cues(source_cues, translations,
