@@ -70,6 +70,26 @@ ollama pull hf.co/tencent/Hy-MT2-7B-GGUF:Q4_K_M
 
 如果你使用其他 Ollama 模型，请将 `.env` 中的 `HY_MT_MODEL` 改为对应标签。
 
+### 可选：说话人分析
+
+说话人分析依赖 PyTorch，建议复用 Qwen 虚拟环境，并将 ECAPA-TDNN 模型放在 `models\speechbrain`。先安装与现有 PyTorch 版本及 CUDA 构建匹配的 `torchaudio`，再安装可选依赖。当前 `venv-qwen-asr` 使用 `torch 2.11.0+cu128`，对应命令为：
+
+```powershell
+$qwenPython = 'G:\Python\venv-qwen-asr\Scripts\python.exe'
+& $qwenPython -m pip install --index-url https://download.pytorch.org/whl/cu128 "torchaudio==2.11.0+cu128"
+& $qwenPython -m pip install -r requirements-diarization.txt
+```
+
+转换音频后可单独运行说话人分析；`--save-gallery` 会将新聚类的说话人声纹存入默认的 `work\voiceprints.json`：
+
+```powershell
+& $qwenPython scripts\01b_diarize_speakers.py ".\work\radio.wav" `
+  --model-dir ".\models\speechbrain" `
+  --save-gallery
+```
+
+也可使用 `--enroll "姓名=音频.wav"` 将已知说话人的干净语音注册到声纹库。该步骤当前独立运行，尚未接入一键转录流程。
+
 ## 一键生成双语字幕
 
 ```powershell
