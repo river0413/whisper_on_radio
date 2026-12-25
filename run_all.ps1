@@ -9,7 +9,14 @@
     [switch]$NoQwenAssist,
     [string]$MainPython,
     [string]$QwenPython,
-    [switch]$OfflineQwen
+    [switch]$OfflineQwen,
+    [switch]$Diarize,
+    [int]$NumSpeakers = 2,
+    [double]$DiarizeMergeThreshold = 0.80,
+    [switch]$SaveGallery,
+    [string]$SpeakerCast,
+    [switch]$NoSpeakerLabels,
+    [switch]$SkipProofread
 )
 $ErrorActionPreference = "Stop"
 $root = $PSScriptRoot
@@ -78,8 +85,30 @@ if ($LyricsReferenceFile -and -not (Test-Path $LyricsReferenceFile)) {
 if (-not (Test-Path -LiteralPath $MainPython -PathType Leaf)) {
     throw "找不到主环境 Python: $MainPython。请先运行 .\setup_environments.ps1，或在 .env 中设置 MAIN_PYTHON，或使用 -MainPython 指定路径。"
 }
+if (-not $Diarize -and $env:DIARIZE_SPEAKERS -eq '1') { $Diarize = $true }
+if (-not $env:DIARIZE_NUM_SPEAKERS) { $env:DIARIZE_NUM_SPEAKERS = "$NumSpeakers" }
+if (-not $env:DIARIZE_MERGE_THRESHOLD) { $env:DIARIZE_MERGE_THRESHOLD = "$DiarizeMergeThreshold" }
+if ($Diarize -and -not (Test-Path -LiteralPath $QwenPython -PathType Leaf)) {
+    throw "说话人分析依赖 PyTorch + speechbrain，需要 Qwen 环境 Python: $QwenPython。请先运行 .\setup_environments.ps1，或使用 -QwenPython 指定路径。"
+}
+if ($SpeakerCast -and -not $Diarize) {
+    throw "-SpeakerCast 需要同时启用 -Diarize（说话人复核依赖声学分析结果）。"
+}
 $wav = & $MainPython "$root\scripts\01_get_audio.py" $Audio
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
+$speakersJson = $null
+if ($Diarize) {
+    # 说话人分析（Silero VAD + ECAPA-TDNN）在 Qwen 环境（PyTorch）中运行，输出 <wav>.speakers.json
+    $diarizeArgs = @("$root\scripts\01b_diarize_speakers.py", $wav, "--num-speakers", "$NumSpeakers",
+        "--merge-threshold", "$DiarizeMergeThreshold")
+    if ($SaveGallery) { $diarizeArgs += "--save-gallery" }
+    & $QwenPython @diarizeArgs
+    if ($LASTEXITCODE) { exit $LASTEXITCODE }
+    $speakersJson = [System.IO.Path]::ChangeExtension($wav, ".speakers.json")
+    if (-not (Test-Path -LiteralPath $speakersJson)) {
+        throw "说话人分析完成但未找到输出文件: $speakersJson"
+    }
+}
 $resolvedAsrBackend = $AsrBackend
 if (-not $resolvedAsrBackend) { $resolvedAsrBackend = $env:ASR_BACKEND }
 if (-not $resolvedAsrBackend) { $resolvedAsrBackend = Get-DotEnvValue 'ASR_BACKEND' }
@@ -128,6 +157,16 @@ if ($TermsFile) {
 }
 if ($LyricsReferenceFile) {
     $proofreadArgs += @("--lyrics-reference", $LyricsReferenceFile)
+}
+if ($speakersJson) {
+    $proofreadArgs += @("--speakers-json", $speakersJson)
+    if ($SpeakerCast) { $proofreadArgs += @("--speaker-cast", $SpeakerCast) }
+    if ($NoSpeakerLabels) { $proofreadArgs += "--no-speaker-labels" }
+}
+if ($SkipProofread) {
+    # 跳过 DeepSeek 校对：日文转录 + 中文初译直接合成双语字幕
+    & $MainPython "$root\scripts\04b_merge_bilingual.py" $ja --zh-srt $zh
+    exit $LASTEXITCODE
 }
 & $MainPython "$root\scripts\04_proofread_srt.py" @proofreadArgs
 exit $LASTEXITCODE

@@ -1,5 +1,5 @@
 .env
-
+.acl-recovery/
 translate_pdf_hy_mt2.ps1
 work/
 models/
@@ -10,6 +10,8 @@ docs/
 *.wav
 *.mp3
 *.m4a
+*.mp4
+
 *.flac
 *.ogg
 *.translation-checkpoint.json

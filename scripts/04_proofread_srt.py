@@ -30,6 +30,8 @@ _PROOFREAD_SYSTEM_PROMPT = (
     "删除整条错误字幕时，输出“编号\t<DELETE>\t<DELETE>”"
     "或“起止编号\t<DELETE>\t<DELETE>”。"
     "输入中的罗马音只用于辅助读音核对，不是输出内容；"
+    "日文原文开头若有【说话人】标签，表示声学分析认为该句可能由这位说话人说出，"
+    "仅供判断人称、语气和换人点参考，可能有错；输出日文时仍保留该标签原样放在句首，不要翻译或改写标签。"
     "所有输入编号必须且只能被覆盖一次；不要遗漏、重复或覆盖未指定编号，不要附加解释。"
     "如果遇到短日文-短中文文本，联系上下文，若有上文中提到了来自xxx的什么歌曲，则一律删除此类文本"
     "文段最后的广告酌情删除。"
@@ -455,6 +457,220 @@ def _proofread_slices(total, max_lines):
             for start in range(1, total + 1, size)]
 
 
+_SPEAKER_PREFIX = re.compile(r"^【[^】]{1,24}】")
+
+
+def load_speaker_segments(path):
+    """Load a *.speakers.json produced by 01b_diarize_speakers.py."""
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    segs = []
+    for seg in data.get("segments", []):
+        name = str(seg.get("speaker") or "").strip()
+        if name:
+            segs.append((float(seg["start"]), float(seg["end"]), name))
+    if not segs:
+        raise ValueError(f"说话人分析结果中没有说话人片段: {path}")
+    return segs
+
+
+def speaker_at(segs, start, end):
+    """Return the speaker whose segment overlaps [start, end) the most."""
+    best, best_overlap = None, 0.0
+    for s, e, name in segs:
+        overlap = min(e, end) - max(s, start)
+        if overlap > best_overlap:
+            best, best_overlap = name, overlap
+    return best
+
+
+def speaker_names_from_segments(segs):
+    """Return the distinct speaker names in order of total speech time (desc)."""
+    totals = {}
+    for s, e, name in segs:
+        totals[name] = totals.get(name, 0.0) + max(0.0, e - s)
+    return [name for name, _ in sorted(totals.items(), key=lambda kv: -kv[1])]
+
+
+def speaker_cast_candidates(segs, cast):
+    """Names the LLM may assign, plus the diarization labels seen in the timeline.
+
+    Returns (allowed, labels): ``allowed`` is the closed vocabulary the model may
+    output; ``labels`` is the list of diarization labels ordered by total speech
+    time. With a cast list the vocabulary is the cast only: the diarization
+    labels stay in the input as a (possibly wrong) acoustic hint, but letting
+    the model echo a ``SPEAKER_xx`` placeholder back would leave a raw label in
+    the final subtitles instead of a real name.
+    """
+    labels = speaker_names_from_segments(segs)
+    names = [n.strip() for n in cast if n and n.strip()]
+    allowed = list(dict.fromkeys(names)) if names else list(labels)
+    return allowed, labels
+
+
+def _restore_speaker_labels_by_cue(cues, labels, source_cues, fallback_segs=None):
+    """Apply LLM speaker labels to the Japanese line of each merged output cue.
+
+    ``labels`` maps original cue numbers (1-based, into ``source_cues``) to names.
+    Because proofreading may merge or delete cues, output cues are matched back to
+    original numbers by time: every source cue whose midpoint lies inside the output
+    cue votes with its duration, and the name with the longest total time wins.
+    When nothing votes, fall back to the diarization timeline, then to no label.
+    """
+    numbered = [
+        (index, _timestamp_seconds(cue.start), _timestamp_seconds(cue.end))
+        for index, cue in enumerate(source_cues, start=1)
+    ]
+    restored = []
+    for cue in cues:
+        lines = cue.text.split("\n")
+        ja = _SPEAKER_PREFIX.sub("", lines[0]).strip() if lines else ""
+        name = None
+        start, end = _timestamp_seconds(cue.start), _timestamp_seconds(cue.end)
+        votes = {}
+        for number, s, e in numbered:
+            mid = (s + e) / 2
+            if start <= mid <= end:
+                speaker = labels.get(number)
+                if speaker:
+                    votes[speaker] = votes.get(speaker, 0.0) + (e - s)
+        if votes:
+            name = max(votes.items(), key=lambda kv: kv[1])[0]
+        if name is None and fallback_segs is not None:
+            name = speaker_at(fallback_segs, start, end)
+        lines[0] = _with_speaker_prefix(ja, name)
+        restored.append(Cue(cue.index, cue.start, cue.end, "\n".join(lines), cue.avg_logprob))
+    return restored
+
+
+def _with_speaker_prefix(text, speaker):
+    text = _SPEAKER_PREFIX.sub("", text).strip()
+    return f"【{speaker}】{text}" if speaker else text
+
+
+def _restore_speaker_labels(cues, speaker_segs, keep=True):
+    """Normalise 【说话人】 labels on the Japanese line of each bilingual cue.
+
+    The Japanese line is the first line of each cue. With keep=True the label is
+    (re-)applied from the diarization timeline so it is always present and correct;
+    with keep=False any label the model copied through is stripped.
+    """
+    restored = []
+    for cue in cues:
+        lines = cue.text.split("\n")
+        if not lines:
+            restored.append(cue)
+            continue
+        ja = lines[0]
+        if keep:
+            name = speaker_at(speaker_segs, _timestamp_seconds(cue.start), _timestamp_seconds(cue.end))
+            lines[0] = _with_speaker_prefix(ja, name)
+        else:
+            lines[0] = _SPEAKER_PREFIX.sub("", ja).strip()
+        restored.append(Cue(cue.index, cue.start, cue.end, "\n".join(lines), cue.avg_logprob))
+    return restored
+
+
+_SPEAKER_LABEL_LINE = re.compile(r"^\s*(\d+)\s*\t\s*(.+?)\s*$")
+
+
+_SPEAKER_SYSTEM_PROMPT = (
+    "你是日语广播字幕的说话人标注员。输入是按时间顺序排列的日文字幕（每行：编号、"
+    "可选的【声学标签】、日文），你要判断每一行是谁说的。"
+    "声学标签来自声纹聚类，可能有错，只能作为参考，最终以对话内容为准。"
+    "判断依据：自我介绍、称呼对方的方式、第一人称（僕/私/あたし等）、语气、"
+    "问答关系（谁在提问、谁在回答）、以及节目角色分工（主持人与嘉宾）。"
+    "每行严格输出两列，列之间用真正的制表符分隔：编号\t说话人，"
+    "不要解释，不要输出日文，编号必须且只能出现一次。"
+    "只能从候选名单中选一个名字输出；若某行确实无法判断，输出与上一行相同的名字。"
+)
+
+
+def _parse_speaker_labels(text, expected_numbers, allowed_names):
+    """Parse "编号<TAB>说话人" lines; return ({cue number: name}, missing numbers).
+
+    A name outside ``allowed_names`` counts as "no answer" for that line (it is
+    reported as missing and asked again) instead of aborting the whole batch.
+    """
+    result = {}
+    expected = set(expected_numbers)
+    for line in text.strip().splitlines():
+        if not line.strip():
+            continue
+        match = _SPEAKER_LABEL_LINE.fullmatch(line)
+        if not match:
+            raise ValueError(f"说话人结果格式错误，要求每行两列（Tab 分隔）: {line}")
+        index = int(match.group(1))
+        if index not in expected:
+            raise ValueError(f"说话人结果包含未指定的字幕编号: {index}")
+        if index in result:
+            raise ValueError(f"说话人结果重复覆盖字幕编号: {index}")
+        name = match.group(2).strip().strip("【】")
+        if name not in allowed_names:
+            print(f"提示: 第 {index} 行的说话人不在候选名单中，将重试: {name}",
+                  file=sys.stderr)
+            continue
+        result[index] = name
+    return result, expected - set(result)
+
+
+def _complete_speaker_labels(numbers, request, allowed_names):
+    """Call the LLM until every requested number has exactly one speaker label."""
+    labels, missing = _parse_speaker_labels(request(numbers), numbers, allowed_names)
+    if missing:
+        retry_labels, still_missing = _parse_speaker_labels(
+            request(sorted(missing)), missing, allowed_names)
+        labels.update(retry_labels)
+        if still_missing:
+            raise ValueError(
+                f"说话人识别仍缺少字幕编号 {', '.join(map(str, sorted(still_missing)))}，"
+                "请检查模型输出")
+    return labels
+
+
+def _labelled_speaker_lines(ja_items, acoustic_names, numbers):
+    """TSV rows "编号<TAB>声学标签<TAB>日文" for the speaker-labelling prompt."""
+    return "\n".join(
+        f"{n}\t{acoustic_names[n - 1] or ''}\t"
+        f"{ja_items[n - 1].replace(chr(10), ' ')}"
+        for n in numbers
+    )
+
+
+def deepseek_speaker_labels(ja_items, acoustic_names, candidates, base_url, key, model,
+                            max_lines=200, thinking="auto", max_tokens=8192,
+                            token_usage=None, cast_names=None):
+    """Ask DeepSeek who speaks each line; return {cue number: name}.
+
+    ``ja_items`` are the Japanese lines (without speaker prefixes), ``acoustic_names``
+    the diarization label per line (None when unknown). ``candidates`` is the closed
+    vocabulary the model may choose from; ``cast_names`` (optional) are the real names
+    from --speaker-cast, used for the role hint.
+    """
+    if len(ja_items) != len(acoustic_names):
+        raise ValueError("日文字幕与声学说话人标签数量不一致，无法标注说话人")
+    all_labels = {}
+    hint = ""
+    if cast_names:
+        hint = ("\n本期候选说话人（按出场顺序）：" + "、".join(cast_names)
+                + "。结合自我介绍与对话内容判断每行是谁说的；"
+                  "候选名单按出场顺序排列，第一位通常是主持人。\n")
+    for numbers in tqdm(_proofread_slices(len(ja_items), max_lines),
+                        desc="DeepSeek 说话人标注", unit="段", file=sys.stderr):
+        def request(target):
+            user_prompt = (
+                "\n候选名单：" + "、".join(candidates) + "。\n"
+                + hint
+                + "每行输入依次为编号、声学标签（可能为空）、日文，列之间以制表符分隔。\n"
+                "输出两列：编号<TAB>说话人，顺序与输入一致。\n"
+                "待标注条目：\n"
+                + _labelled_speaker_lines(ja_items, acoustic_names, target)
+            )
+            return _deepseek_request(
+                _SPEAKER_SYSTEM_PROMPT, user_prompt, base_url, key, model,
+                thinking, max_tokens, token_usage)
+        all_labels.update(_complete_speaker_labels(numbers, request, candidates))
+    return all_labels
+
 def _deepseek_request(system_prompt, user_prompt, base_url, key, model, thinking, max_tokens,
                       token_usage=None):
     """Send one chat completion; drop the thinking field if the API rejects it."""
@@ -768,6 +984,16 @@ def main(argv=None):
                    help="带日文和中文歌词的 LRC 文件；重建歌词字幕时间轴")
     p.add_argument("--no-merge-short", action="store_true",
                    help="不合并相邻的短字幕句子")
+    p.add_argument("--speakers-json",
+                   help="01b_diarize_speakers.py 输出的 *.speakers.json；"
+                        "启用后每条日文字幕前加【说话人】标签供校对参考，"
+                        "最终字幕默认保留该标签（--no-speaker-labels 可去掉）")
+    p.add_argument("--speaker-cast",
+                   help="本期出场人物，逗号分隔（第一位通常是主持人），例如 "
+                        "\"進藤あまね,西尾夕香\"；指定后会调用 DeepSeek 结合对话内容"
+                        "修正每条字幕的说话人，结果以候选名单为准")
+    p.add_argument("--no-speaker-labels", action="store_true",
+                   help="最终字幕不输出【说话人】标签，仅用于校对参考")
     p.add_argument("--short-cue-chars", type=int, default=12,
                    help="短句合并的每条字幕最大字符数（默认 12）")
     p.add_argument("--merge-gap", type=float, default=0.5,
@@ -824,6 +1050,34 @@ def main(argv=None):
     cues = parse_srt(src.read_text(encoding="utf-8"))
     if not cues:
         fail("SRT 中没有字幕")
+    speaker_names = None
+    if args.speakers_json:
+        speakers_path = Path(args.speakers_json)
+        if not speakers_path.is_file():
+            fail(f"找不到说话人分析结果: {speakers_path}")
+        try:
+            speaker_segs = load_speaker_segments(speakers_path)
+        except (OSError, UnicodeError, ValueError, json.JSONDecodeError) as e:
+            fail(f"说话人分析结果读取失败: {e}")
+        speaker_names = []
+        for cue in cues:
+            name = speaker_at(
+                speaker_segs,
+                _timestamp_seconds(cue.start), _timestamp_seconds(cue.end))
+            speaker_names.append(name)
+        labelled = sum(1 for n in speaker_names if n)
+        print(f"说话人标签：{labelled}/{len(cues)} 条字幕已标注，"
+              f"{len(set(n for n in speaker_names if n))} 位说话人", file=sys.stderr)
+        if args.no_speaker_labels:
+            # Only used as a hint for the model; strip from the model's own output later
+            pass
+    speaker_cast = []
+    if args.speaker_cast:
+        speaker_cast = [n.strip() for n in args.speaker_cast.split(",") if n.strip()]
+        if not speaker_cast:
+            fail("--speaker-cast 至少需要一个名字")
+        if args.speakers_json is None:
+            fail("--speaker-cast 需要同时指定 --speakers-json")
     lyrics_cue_lines = []
     if args.lyrics_reference:
         lyrics_path = Path(args.lyrics_reference)
@@ -834,11 +1088,32 @@ def main(argv=None):
         if not lyrics_cue_lines:
             fail(f"LRC 中没有可识别的带时间戳歌词行: {lyrics_path}")
         cues, lrc_drafts = lyrics_cues(lyrics_cue_lines, cues)
+        if speaker_names is not None:
+            speaker_names = [
+                speaker_at(speaker_segs,
+                           _timestamp_seconds(cue.start), _timestamp_seconds(cue.end))
+                for cue in cues
+            ]
     token_usage = None if args.no_token_usage else _TokenUsage()
     proofreading = bool(args.zh_srt)
+    llm_speaker_labels = None
     try:
+        if speaker_cast:
+            allowed_names, _ = speaker_cast_candidates(speaker_segs, speaker_cast)
+            print(f"说话人复核：候选 {', '.join(allowed_names)}，"
+                  f"由 DeepSeek 结合对话内容判断", file=sys.stderr)
+            llm_speaker_labels = deepseek_speaker_labels(
+                [cue.text for cue in cues], speaker_names,
+                allowed_names, args.deepseek_base_url, key, args.deepseek_chat_model,
+                args.proofread_lines, args.proofread_thinking, args.proofread_max_tokens,
+                token_usage, cast_names=speaker_cast)
+            print(f"说话人复核：{len(llm_speaker_labels)} 条已由 DeepSeek 标注，"
+                  f"最终标签以复核结果为准", file=sys.stderr)
         japanese = [cue.text for cue in cues]
-        romaji = [_romanize_japanese(text) for text in japanese]
+        if speaker_names is not None:
+            japanese = [_with_speaker_prefix(t, n) if n else t
+                        for t, n in zip(japanese, speaker_names)]
+        romaji = [_romanize_japanese(_SPEAKER_PREFIX.sub("", text)) for text in japanese]
         if proofreading:
             if args.lyrics_reference:
                 drafts = lrc_drafts
@@ -901,10 +1176,30 @@ def main(argv=None):
         output_cues = _merge_short_cues(source_cues, translations,
                                         max_chars=args.short_cue_chars,
                                         max_gap=args.merge_gap)
+    if speaker_names is not None:
+        if args.no_speaker_labels:
+            output_cues = _restore_speaker_labels(output_cues, speaker_segs, keep=False)
+        elif speaker_cast:
+            output_cues = _restore_speaker_labels_by_cue(
+                output_cues, llm_speaker_labels, cues, fallback_segs=speaker_segs)
+        else:
+            output_cues = _restore_speaker_labels(output_cues, speaker_segs, keep=True)
+    romaji_out = out.with_name(out.stem + "-romaji.srt")
+    review_cues = []
+    for cue in output_cues:
+        japanese, separator, chinese = cue.text.partition("\n")
+        if not separator:
+            raise ValueError(
+                f"双语字幕缺少中文行，无法生成罗马音校对稿: {cue.index}")
+        romaji_line = _romanize_japanese(_SPEAKER_PREFIX.sub("", japanese))
+        review_cues.append(Cue(cue.index, cue.start, cue.end,
+                               f"{japanese}\n{romaji_line}\n{chinese}"))
     output_cues = _annotate_low_confidence(output_cues, args.confidence_threshold)
     output_cues = _wrap_long_subtitle_lines(output_cues)
     write_srt(output_cues, out, include_confidence=False)
+    write_srt(review_cues, romaji_out, include_confidence=False)
     print(out)
+    print(romaji_out)
 
 
 if __name__ == "__main__":

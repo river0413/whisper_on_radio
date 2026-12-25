@@ -4,3 +4,4 @@ requests
 pytest
 tqdm
 pykakasi
+soundcard>=0.4.6; sys_platform == "win32"

@@ -80,15 +80,55 @@ $qwenPython = 'G:\Python\venv-qwen-asr\Scripts\python.exe'
 & $qwenPython -m pip install -r requirements-diarization.txt
 ```
 
-转换音频后可单独运行说话人分析；`--save-gallery` 会将新聚类的说话人声纹存入默认的 `work\voiceprints.json`：
+转换音频后可单独运行说话人分析。默认按 2 位说话人聚类；用 `--num-speakers` 指定人数（三人节目传 3），`--save-gallery` 会把未能匹配到声纹库的新说话人以 `SPEAKER_xx` 存入默认的 `work\voiceprints.json`：
 
 ```powershell
 & $qwenPython scripts\01b_diarize_speakers.py ".\work\radio.wav" `
   --model-dir ".\models\speechbrain" `
+  --num-speakers 3 `
   --save-gallery
 ```
 
-也可使用 `--enroll "姓名=音频.wav"` 将已知说话人的干净语音注册到声纹库。该步骤当前独立运行，尚未接入一键转录流程。
+输出 `<音频名>.speakers.json`，包含每段语音的起止时间、说话人（匹配到声纹库时为人名，否则为 `SPEAKER_xx`）和置信度。可用 `--match-threshold`（默认 0.55）调整簇质心与声纹库的余弦相似度阈值，`--window-sec` / `--step-sec` 调整子窗时长与步长，`--merge-threshold` / `--min-cluster-sec` 控制簇合并与吸收。
+
+也可使用 `--enroll "姓名=音频.wav"` 将已知说话人的干净语音注册到声纹库。
+
+#### 说话人分析算法
+
+ECAPA-TDNN 对输入长度敏感，短片段补零会显著拉低同一人相邻片段之间的相似度，因此脚本只送入原长片段、不补零：
+
+1. Silero VAD 切出语音段，丢弃短于 `--min-segment-sec`（默认 0.6 s）的段；
+2. 每个语音段切成 3 s 子窗（步长 1.5 s，子窗不跨越段边界，不补零），每个子窗单独取一个 ECAPA-TDNN 嵌入——长段里换人时，前后子窗会落入不同簇；
+3. 对全部子窗做 complete-linkage 层次聚类（余弦距离），固定 `k = --num-speakers`；质心相似度高于 `--merge-threshold`（默认 0.80）的簇合并（同一人被拆成两簇），总时长不足 `--min-cluster-sec`（默认 30 s）的簇并入最近邻；最后按总发言时长重排簇编号；
+4. 段内连续同簇子窗合并为 run，不足 1 s 的 run 丢弃，再跨段合并相邻同说话人片段；
+5. 每个簇的质心与声纹库做一次贪心匹配（一个簇只能对应一个已注册说话人），未匹配的簇命名为 `SPEAKER_xx`。
+
+该流程适合 2～4 人的广播/对谈节目，不适用于人数很多或频繁抢话的场景。若两位说话人被合并为一簇，可提高 `--num-speakers`（允许大于实际人数，多余的簇会被合并或吸收）；若 minority 说话人的短语音仍被并入多数簇，可提高 `--min-segment-sec` 只保留较长片段。
+
+#### 在一键流程中启用说话人分析
+
+```powershell
+.\run_all.ps1 -Audio ".\radio.mp3" -Diarize -NumSpeakers 3
+```
+
+`-Diarize` 会在音频转换后、转录前运行说话人分析（需要 Qwen 环境中的 PyTorch + speechbrain），生成 `<音频名>.speakers.json`；校对步骤会读取该文件，在每条日文字幕前加上 `【说话人】` 标签供 DeepSeek 判断人称、语气与换人，最终双语字幕也会保留该标签。加 `-NoSpeakerLabels` 可让标签只用于校对、不出现在最终字幕中；`-SaveGallery` 等价于单独运行时的 `--save-gallery`。也可在 `.env` 中设置 `DIARIZE_SPEAKERS=1` 默认启用。
+
+#### 用对话内容复核说话人（推荐）
+
+声纹聚类对音色接近的两位说话人（例如两位女声）经常分不开：它只看音色，不看"谁在回答谁"。节目嘉宾已知时，把出演名单告诉校对步骤，DeepSeek 会结合对话内容重新判断每条字幕是谁说的：
+
+```powershell
+.\run_all.ps1 -Audio ".\radio.mp3" -Diarize -NumSpeakers 2 `
+  -SpeakerCast "進藤あまね,西尾夕香"
+```
+
+`-SpeakerCast` 接受逗号分隔的出演名单，按"主持人、嘉宾"的顺序填写（名单第一位会作为主持人提示给模型）。流程变为：
+
+1. 声纹聚类先给每条字幕打一个**可能出错的**声学标签（`SPEAKER_00` 等，或声纹库匹配到的人名）；
+2. 校对前另发一次请求，把每条字幕的"编号、声学标签、日文原文"连同出演名单交给 DeepSeek，让它结合上下文（自我介绍、接话关系、称呼）判断说话人；模型只能从"出演名单 + 声学标签"中选择，缺号会重试一次；
+3. **最终字幕以 DeepSeek 的判断为准**；校对请求本身仍带着声学标签，只用它来辅助判断人称与语气。若复核请求失败或未启用 `-SpeakerCast`，则回退到声学标签。
+
+单独运行校对脚本时对应 `--speaker-cast "進藤あまね,西尾夕香"`（需同时提供 `--speakers-json`）。复杂数人节目里，最终结果仍建议对照音频人工抽查几个换人点。
 
 ## 一键生成双语字幕
 
@@ -96,7 +136,7 @@ $qwenPython = 'G:\Python\venv-qwen-asr\Scripts\python.exe'
 .\run_all.ps1 -Audio ".\radio.mp3"
 ```
 
-脚本按顺序执行音频转换、日语转录、本地中文初译和 DeepSeek 全量校对。Whisper 后端使用主环境（`MAIN_PYTHON`），Qwen3 后端使用独立环境（`QWEN_PYTHON`），两个环境互不导入对方的依赖。解释器路径按“命令行参数 > 当前环境变量 > `.env` > 默认路径”的顺序解析：可在 `.env` 中设置 `MAIN_PYTHON`、`QWEN_PYTHON`，也可用 `-MainPython`、`-QwenPython` 临时覆盖。已缓存 Qwen 模型且网络不可用时可运行 `.\run_all.ps1 -Audio ".\radio.mp3" -OfflineQwen`。可选参数：
+脚本按顺序执行音频转换、（可选）说话人分析、日语转录、本地中文初译和 DeepSeek 全量校对。Whisper 后端使用主环境（`MAIN_PYTHON`），Qwen3 后端和说话人分析使用独立环境（`QWEN_PYTHON`），两个环境互不导入对方的依赖。解释器路径按“命令行参数 > 当前环境变量 > `.env` > 默认路径”的顺序解析：可在 `.env` 中设置 `MAIN_PYTHON`、`QWEN_PYTHON`，也可用 `-MainPython`、`-QwenPython` 临时覆盖。已缓存 Qwen 模型且网络不可用时可运行 `.\run_all.ps1 -Audio ".\radio.mp3" -OfflineQwen`。可选参数：
 
 ```powershell
 .\run_all.ps1 -Audio ".\radio.mp3" `
@@ -104,6 +144,8 @@ $qwenPython = 'G:\Python\venv-qwen-asr\Scripts\python.exe'
   -ReferenceFile ".\program-notes.md" `
   -PromptFile ".\proofreading.md"
 ```
+
+需要标注说话人时加 `-Diarize -NumSpeakers 3`（详见下文“说话人分析”），最终字幕的日文行会带上 `【说话人】` 前缀。
 
 ASR 后端默认是 Whisper。可以在本次运行中切换到 Qwen：
 
@@ -248,6 +290,41 @@ python scripts\02_transcribe_srt.py --help
 python scripts\03_translate_srt.py --help
 python scripts\04_proofread_srt.py --help
 ```
+
+## 实时翻译与透明悬浮字幕
+
+除离线批处理外，可在 `gui.py` 的“实时翻译 (Live)”页边播边译，使用 `.env` 中的 `HY_MT_MODEL_FAST`（当前为 `hf.co/tencent/Hy-MT3-1.8B-GGUF`）低延迟输出中日双语字幕，并可开启置顶半透明/纯透明悬浮字幕窗。也可直接运行命令行：
+
+```powershell
+# 系统播放音频 (--source-type loopback) 回环采集与本地文件/网络流/设备采集
+python scripts\live_translate.py --source-type loopback default
+
+# ASR 与翻译 LLM 同时指定在 GPU 上运行（8GB 显存实测合计约 3.7GB）
+python scripts\live_translate.py --source-type loopback default `
+  --device cuda --ollama-num-gpu 99
+
+# 仅 CPU 运行
+python scripts\live_translate.py --source-type loopback default `
+  --device cpu --ollama-num-gpu 0
+
+# 回放 ASR/字幕 JSON（缺少中文的条目会自动翻译）
+python scripts\live_translate.py ".\work\asr.json" --source-type json `
+  --ollama-num-gpu 99 --emit-events
+
+# 列出可用的系统播放输出设备
+python scripts\live_translate.py --list-loopback
+
+# 本地文件按实时倍速模拟播放
+python scripts\live_translate.py ".\radio.mp3" --source-type file --pace 1.0
+```
+
+- **系统播放音频 (`--source-type loopback`)**：在 Windows 上通过 `soundcard` 的 WASAPI Loopback 录制所选播放设备的输出，只包含系统播放的声音，不会采集麦克风。依赖已列入 `requirements.txt`（`pip install -r requirements.txt`）。
+- **本地文件 / 网络流 / DirectShow 录音设备**：仍通过 FFmpeg 采集（`--source-type file|stream|device`）。
+- **ASR 与 LLM 同卡 GPU**：实时页的“GPU 加速”勾选 `ASR (Whisper) 使用 GPU` 与 `翻译 LLM (Ollama) 使用 GPU` 后，会分别传入 `--device cuda` 与 `--ollama-num-gpu 99`。右侧“实际运行”显示真实位置：ASR 读取 `model.device`，LLM 通过 Ollama `/api/ps` 的 `size_vram / size` 判断；若显存不足自动回退 CPU 或部分图层，会以橙色提示。也可用 `.env` 的 `WHISPER_DEVICE`（`auto|cuda|cpu`）和 `OLLAMA_NUM_GPU`（`auto|99|0`）设置默认值。
+- **JSON 对应（ASR ↔ 实时字幕）**：实时流程统一用 `cue_id` 将 ASR 结果与字幕绑定。`--emit-events` 输出 JSONL 事件（`draft` / `final` 含 `cue` 对象 / `translation_delta` / `translation` / `saved`）；结束时原子写出 `<前缀>.json`，包含 `cues`、`asr`、`subtitles` 三组数组，通过 `cue_id` 一一对应。GUI 的实时字幕与透明悬浮窗均按同一份 JSON 事件更新。也支持用 `--source-type json <asr.json>` 回放已有 ASR/字幕 JSON（GUI 实时页选择“ASR JSON 回放”）。JSON 字段兼容 `cue_id/id/index`、`start/start_ts`、`end/end_ts`、`ja/text`、`zh/chinese/translation`。
+- **翻译延迟优化**：实时翻译默认单句流式（`--stream`、`--translate-batch 1`），启动时后台预热模型（`--warmup`），并保持 `num_ctx`、`num_gpu`、采样参数完全固定，避免 Ollama 因 runner 参数变化反复重载模型；模型常驻时间由 `--keep-alive`（或 `OLLAMA_KEEP_ALIVE`，默认 `30m`）控制；相同日文句会直接命中译文缓存。本机 RTX 5060 8GB 实测首字约 30–80ms，单句完成约 60–150ms（此前每次 5–6 秒主要来自 `num_ctx` 动态变化触发模型重载）。
+- **ASR 提速**：实时页默认使用 6 秒滑动窗口 + 2 秒重叠（更新间隔约 4 秒），`Beam` 默认 1（greedy，最快；精度优先可设 5），`temperature=0` 避免低置信回退多次解码。命令行对应 `--window-seconds 6 --beam-size 1 --temperature 0`。本机 RTX 5060 实测 `large-v3-turbo` 单窗推理：6 秒音频 beam1 约 0.47–0.88 秒，beam5 约 0.56–1.0 秒；首次出字幕从约 10 秒提前到约 7 秒。原始推理已接近该模型在 GPU 上的下限（约 0.5 秒/窗），若要进一步降低识别延迟，可减少 `--window-seconds`（如 4 秒，但句子上下文更短）或换更小的 Whisper 模型；在 RTX 5060 上 `int8_float16` 会触发 `CUBLAS_STATUS_NOT_SUPPORTED`，请继续使用 `float16`。
+- GUI 的实时模式默认选中“系统播放音频 (仅系统声音)”，可在下拉框切换“跟随系统默认输出”或具体扬声器/耳机；`gui.py` 的悬浮字幕按钮可随时开关透明字幕窗。
 
 ## 合成带字幕的视频
 

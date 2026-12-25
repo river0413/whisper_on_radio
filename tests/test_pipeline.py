@@ -1434,7 +1434,11 @@ def test_final_output_marks_low_confidence_but_not_raw_logprob(tmp_path, monkeyp
     assert requests == [(["普通日文"], [1])]
     assert "【low conf：47.2%（概率近似）】" in output_text
     assert "<-0.75->" not in output_text
-    assert not (tmp_path / "marked.zh-ja-romaji.srt").exists()
+    # The romaji review copy is always written alongside the bilingual output;
+    # it carries the same cues as three lines (ja / romaji / zh) without the
+    # low-confidence marker, which is added to the final output only.
+    review_text = (tmp_path / "marked.zh-ja-romaji.srt").read_text(encoding="utf-8")
+    assert parse_srt(review_text)[0].text == "普通日文\nfutsuu nichibun\n精修译文"
     assert parse_srt(output_text)[0].text == (
         "普通日文【low conf：47.2%（概率近似）】\n精修译文"
     )
@@ -1792,3 +1796,114 @@ def test_proofread_main_writes_corrected_merged_cue_and_omits_deleted_cue(
     assert out[0].start == "00:00:00,000"
     assert out[0].end == "00:00:02,000"
     assert out[0].text == "修正後の日文\n合并后的中文"
+
+
+def _write_speaker_json(path, segments):
+    path.write_text(json.dumps(
+        {"audio": "a.wav", "duration": 30.0, "method": "v4-subwindow",
+         "segments": [{"start": s, "end": e, "speaker": n} for s, e, n in segments]},
+        ensure_ascii=False), encoding="utf-8")
+
+
+def test_speaker_cast_candidates_puts_cast_first_and_keeps_diarization_labels():
+    m = load("04_proofread_srt")
+    segs = [(0.0, 5.0, "SPEAKER_01"), (5.0, 13.0, "SPEAKER_00"),
+            (13.0, 15.0, "SPEAKER_01")]
+    # With a cast the model may only answer with cast names: a SPEAKER_xx
+    # placeholder echoed back would end up in the final subtitles.
+    allowed, labels = m.speaker_cast_candidates(segs, ["進藤あまね", "西尾夕香"])
+    assert allowed == ["進藤あまね", "西尾夕香"]
+    assert labels == ["SPEAKER_00", "SPEAKER_01"]
+    # Without a cast the diarization labels are the vocabulary.
+    allowed, _ = m.speaker_cast_candidates(segs, [])
+    assert allowed == ["SPEAKER_00", "SPEAKER_01"]
+
+
+def test_parse_speaker_labels_is_strict_and_reports_missing():
+    m = load("04_proofread_srt")
+    labels, missing = m._parse_speaker_labels(
+        "1\t進藤あまね\n2\t【西尾夕香】\n", [1, 2, 3], ["進藤あまね", "西尾夕香"])
+    assert labels == {1: "進藤あまね", 2: "西尾夕香"}
+    assert missing == {3}
+    # An out-of-vocabulary name (e.g. the acoustic placeholder) is "no answer"
+    # for that line, not a fatal error: the line is asked again.
+    labels, missing = m._parse_speaker_labels(
+        "1\tSPEAKER_01\n2\t進藤あまね\n", [1, 2], ["進藤あまね", "西尾夕香"])
+    assert labels == {2: "進藤あまね"}
+    assert missing == {1}
+    with pytest.raises(ValueError, match="重复覆盖"):
+        m._parse_speaker_labels("1\tA\n1\tB", [1], ["A", "B"])
+    with pytest.raises(ValueError, match="未指定"):
+        m._parse_speaker_labels("9\tA", [1], ["A"])
+
+
+def test_complete_speaker_labels_retries_lines_answered_with_a_placeholder():
+    m = load("04_proofread_srt")
+    answers = iter(["1\tSPEAKER_01\n2\t西尾夕香\n", "1\t進藤あまね\n"])
+    labels = m._complete_speaker_labels(
+        [1, 2], lambda numbers: next(answers), ["進藤あまね", "西尾夕香"])
+    assert labels == {1: "進藤あまね", 2: "西尾夕香"}
+
+
+def test_speaker_cast_main_relies_on_llm_labels_and_falls_back_to_acoustics(
+        tmp_path, monkeypatch):
+    m = load("04_proofread_srt")
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "x")
+    # 0-4s: acoustics wrongly say 進藤; 4-8s: acoustics has no segment at all
+    _write_speaker_json(tmp_path / "a.speakers.json", [
+        (0.0, 4.0, "SPEAKER_01"), (8.0, 12.0, "SPEAKER_00")])
+    japanese = (
+        "1\n00:00:00,000 --> 00:00:02,000\nハッピーアラウンド 相本凜子役 西尾夕香です\n\n"
+        "2\n00:00:02,000 --> 00:00:04,000\nリリカルリリー 加速春奈役 進藤あまねです\n\n"
+        "3\n00:00:04,000 --> 00:00:06,000\nよろしくお願いします\n\n"
+        "4\n00:00:08,000 --> 00:00:10,000\n今日は\n\n"
+        "5\n00:00:10,000 --> 00:00:12,000\nお願いします\n"
+    )
+    f = tmp_path / "a.ja.srt"
+    f.write_text(japanese, encoding="utf-8")
+    zh = tmp_path / "a.zh.srt"
+    zh.write_text(japanese, encoding="utf-8")
+    seen = {}
+
+    def fake_labels(ja_items, acoustic_names, candidates, *args, cast_names=None, **kw):
+        seen["rows"] = list(zip(acoustic_names, ja_items))
+        seen["candidates"] = candidates
+        seen["cast"] = cast_names
+        return {1: "西尾夕香", 2: "進藤あまね", 3: "西尾夕香", 4: "進藤あまね", 5: "進藤あまね"}
+
+    def fake_proofread(ja, *args):
+        seen["proofread_ja"] = list(ja)
+        return [
+            m._ProofreadRow(
+                (i + 1,), m._SPEAKER_PREFIX.sub("", ja[i]), f"译{i + 1}")
+            for i in range(len(ja))
+        ]
+
+    monkeypatch.setattr(m, "deepseek_speaker_labels", fake_labels)
+    monkeypatch.setattr(m, "deepseek_proofread", fake_proofread)
+
+    m.main([str(f), "--zh-srt", str(zh), "--speakers-json",
+            str(tmp_path / "a.speakers.json"),
+            "--speaker-cast", "進藤あまね,西尾夕香", "--no-merge-short"])
+    out = parse_srt((tmp_path / "a.zh-ja.srt").read_text(encoding="utf-8"))
+    assert [c.text for c in out] == [
+        "【西尾夕香】ハッピーアラウンド 相本凜子役 西尾夕香です\n译1",
+        "【進藤あまね】リリカルリリー 加速春奈役 進藤あまねです\n译2",
+        "【西尾夕香】よろしくお願いします\n译3",
+        "【進藤あまね】今日は\n译4",
+        "【進藤あまね】お願いします\n译5",
+    ]
+    # The labeller sees every original line, the per-line acoustic hint and the cast.
+    assert [n for n, _ in seen["rows"]] == [
+        "SPEAKER_01", "SPEAKER_01", None, "SPEAKER_00", "SPEAKER_00"]
+    assert seen["cast"] == ["進藤あまね", "西尾夕香"]
+    # The labeller gets plain Japanese (no acoustic prefix) next to the acoustic hint.
+    assert seen["rows"][0][1] == "ハッピーアラウンド 相本凜子役 西尾夕香です"
+    # Proofreading receives the acoustic prefixes: the LLM-corrected labels are
+    # applied only to the final output.
+    assert seen["proofread_ja"][0].startswith("【SPEAKER_01】")
+    assert seen["proofread_ja"][2] == "よろしくお願いします"
+    # The romaji review file strips labels from the romanised line.
+    review = parse_srt((tmp_path / "a.zh-ja-romaji.srt").read_text(encoding="utf-8"))
+    assert "\n".join(review[0].text.split("\n")[1:]).count("【") == 0
+

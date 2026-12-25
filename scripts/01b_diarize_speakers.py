@@ -1,4 +1,21 @@
-"""Step 1b: Speaker diarization & voiceprint matching using Silero VAD + SpeechBrain ECAPA-TDNN."""
+"""Step 1b: Speaker diarization & voiceprint matching using Silero VAD + SpeechBrain ECAPA-TDNN.
+
+Algorithm (v4, sub-window clustering):
+  1. Silero VAD -> speech segments (>= min_segment_sec).
+  2. Each VAD segment is cut into fixed-length sub-windows (window_sec, hop step_sec)
+     that never cross a segment boundary; every sub-window -> one ECAPA-TDNN embedding.
+     (Short segments <= window_sec are embedded whole, with no zero-padding.)
+  3. All sub-window embeddings are clustered together with complete-linkage
+     agglomerative clustering (cosine). Sub-window embeddings separate speakers even
+     inside one long VAD segment, where a segment-level average would only give a
+     blended voice.
+  4. Clusters whose centroids are more similar than merge_threshold are merged
+     (one speaker split across two clusters) and tiny clusters are absorbed into
+     their nearest neighbour.
+  5. Every VAD segment is labelled by the majority label of its sub-windows. Long
+     segments that contain several speakers are split at the label change points.
+  6. Each cluster is matched once against the voiceprint gallery.
+"""
 import argparse
 import json
 import math
@@ -161,79 +178,197 @@ def _extract_embedding(encoder, chunk: np.ndarray) -> np.ndarray:
     return _l2_normalize(vec)
 
 
-def _window_chunks(
+def _embed_variable_length(encoder, chunks: list[np.ndarray], batch_size: int = 64) -> np.ndarray:
+    """Embed variable-length chunks without zero-padding.
+
+    Chunks are grouped by identical sample length so each batch can be stacked;
+    batches never cross a length group. Output rows are (num_chunks, emb_dim), L2-normalised.
+    """
+    import torch
+
+    if not chunks:
+        return np.zeros((0, 0), dtype=np.float32)
+
+    out: list[np.ndarray | None] = [None] * len(chunks)
+    order = sorted(range(len(chunks)), key=lambda i: len(chunks[i]))
+    i = 0
+    while i < len(order):
+        j = i
+        while j < len(order) and len(chunks[order[j]]) == len(chunks[order[i]]):
+            j += 1
+        for b in range(i, j, batch_size):
+            idx = order[b:min(b + batch_size, j)]
+            tensor = torch.from_numpy(np.stack([chunks[t] for t in idx]))
+            with torch.no_grad():
+                emb = encoder.encode_batch(tensor)
+            e = emb.squeeze(1).cpu().numpy()
+            for t, v in zip(idx, e):
+                out[t] = v
+        i = j
+    X = np.stack(out).astype(np.float32)
+    return X / np.linalg.norm(X, axis=1, keepdims=True)
+
+
+def _segment_embedding(
+    encoder,
     audio: np.ndarray,
-    speech_segments: list[tuple[float, float]],
-    window_sec: float = 1.5,
-    step_sec: float = 0.75,
-    min_chunk_sec: float = 0.4,
-) -> list[tuple[float, float, np.ndarray]]:
-    """Slice VAD speech segments into overlapping windows for ECAPA-TDNN."""
-    chunks = []
-    total_len = len(audio)
-    for start_sec, end_sec in speech_segments:
-        dur = end_sec - start_sec
-        if dur < min_chunk_sec:
-            continue
-        if dur <= window_sec:
-            s_idx = max(0, int(round(start_sec * SAMPLE_RATE)))
-            e_idx = min(total_len, int(round(end_sec * SAMPLE_RATE)))
-            if e_idx > s_idx:
-                chunks.append((start_sec, end_sec, audio[s_idx:e_idx]))
-            continue
+    start_sec: float,
+    end_sec: float,
+    window_sec: float,
+    step_sec: float,
+) -> np.ndarray:
+    """Average embedding over sliding windows of one VAD segment (short segments: whole segment)."""
+    if end_sec - start_sec <= window_sec:
+        chunk = audio[int(start_sec * SAMPLE_RATE):int(end_sec * SAMPLE_RATE)]
+        return _embed_variable_length(encoder, [chunk])[0]
 
-        cur = start_sec
-        while cur < end_sec:
-            win_end = min(end_sec, cur + window_sec)
-            if win_end - cur < min_chunk_sec and chunks:
-                break
-            s_idx = max(0, int(round(cur * SAMPLE_RATE)))
-            e_idx = min(total_len, int(round(win_end * SAMPLE_RATE)))
-            if e_idx > s_idx:
-                chunks.append((cur, win_end, audio[s_idx:e_idx]))
-            if win_end >= end_sec:
-                break
-            cur += step_sec
-    return chunks
+    starts = np.arange(start_sec, end_sec - 0.5 + 1e-6, step_sec)
+    wins = []
+    for cur in starts:
+        win_end = min(end_sec, cur + window_sec)
+        if win_end - cur >= 0.5:
+            wins.append(audio[int(cur * SAMPLE_RATE):int(win_end * SAMPLE_RATE)])
+    if not wins:
+        chunk = audio[int(start_sec * SAMPLE_RATE):int(end_sec * SAMPLE_RATE)]
+        return _embed_variable_length(encoder, [chunk])[0]
+    return _l2_normalize(_embed_variable_length(encoder, wins).mean(0))
 
 
-def cluster_embeddings(
-    embeddings: list[np.ndarray],
-    similarity_threshold: float = 0.65,
-    max_speakers: int | None = None,
-) -> list[int]:
-    """Greedy/centroid cosine clustering without requiring scikit-learn."""
-    if not embeddings:
-        return []
+def _sub_windows(
+    start_sec: float,
+    end_sec: float,
+    window_sec: float,
+    step_sec: float,
+    min_window_sec: float = 1.5,
+) -> list[tuple[float, float]]:
+    """Fixed-length sub-windows inside one VAD segment; never cross the segment boundary.
 
-    centroids: list[np.ndarray] = []
-    counts: list[int] = []
-    labels: list[int] = []
+    Segments shorter than window_sec are embedded whole. Returns [(start, end), ...].
+    """
+    if end_sec - start_sec <= window_sec:
+        return [(start_sec, end_sec)]
+    out = []
+    cur = start_sec
+    while cur < end_sec - min_window_sec + 1e-6:
+        win_end = min(end_sec, cur + window_sec)
+        out.append((cur, win_end))
+        cur += step_sec
+    return out
 
-    for emb in embeddings:
-        norm_emb = _l2_normalize(emb)
-        if not centroids:
-            centroids.append(norm_emb)
-            counts.append(1)
-            labels.append(0)
-            continue
 
-        sims = [float(np.dot(norm_emb, c)) for c in centroids]
-        best_idx = int(np.argmax(sims))
-        best_sim = sims[best_idx]
+def _cluster_windows(
+    X: np.ndarray,
+    k: int,
+    merge_threshold: float,
+    min_cluster_sec: float,
+    durations: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Complete-linkage clustering of sub-window embeddings + centroid merge.
 
-        can_create_new = max_speakers is None or len(centroids) < max_speakers
-        if best_sim >= similarity_threshold or not can_create_new:
-            n = counts[best_idx]
-            centroids[best_idx] = _l2_normalize((centroids[best_idx] * n + norm_emb) / (n + 1))
-            counts[best_idx] = n + 1
-            labels.append(best_idx)
+    Returns (labels, centroids). Clusters are re-indexed by descending total duration.
+    """
+    n = len(X)
+    k = max(1, min(int(k), n))
+    try:
+        from sklearn.cluster import AgglomerativeClustering
+        labels = AgglomerativeClustering(n_clusters=k, metric="cosine", linkage="complete").fit_predict(X)
+    except ImportError:
+        labels = _greedy_kmeans(X, k, durations)
+
+    # Merge clusters whose centroids are nearly identical (one speaker split in two).
+    while True:
+        n_c = labels.max() + 1
+        cents = np.stack([_l2_normalize(X[labels == c].mean(0)) for c in range(n_c)])
+        if n_c < 2:
+            break
+        S = cents @ cents.T
+        np.fill_diagonal(S, -1.0)
+        c1, c2 = np.unravel_index(int(np.argmax(S)), S.shape)
+        if S[c1, c2] < merge_threshold:
+            break
+        labels[labels == c2] = c1
+        _, labels = np.unique(labels, return_inverse=True)
+
+    # Absorb tiny clusters into their nearest neighbour.
+    while True:
+        n_c = labels.max() + 1
+        sizes = np.array([durations[labels == c].sum() for c in range(n_c)])
+        if n_c < 2 or sizes.min() >= min_cluster_sec:
+            break
+        c_small = int(np.argmin(sizes))
+        cents = np.stack([_l2_normalize(X[labels == c].mean(0)) for c in range(n_c)])
+        sims = cents[c_small] @ cents.T
+        sims[c_small] = -1.0
+        labels[labels == c_small] = int(np.argmax(sims))
+        _, labels = np.unique(labels, return_inverse=True)
+
+    # Re-index by descending total duration.
+    n_c = labels.max() + 1
+    sizes = [(float(durations[labels == c].sum()), c) for c in range(n_c)]
+    order = [c for _, c in sorted(sizes, key=lambda t: -t[0])]
+    remap = {c: i for i, c in enumerate(order)}
+    labels = np.array([remap[int(l)] for l in labels])
+    cents = np.stack([_l2_normalize(X[labels == i].mean(0)) for i in range(len(order))])
+    return labels, cents
+
+
+def _runs_from_labels(
+    idx: list[int],
+    lab: np.ndarray,
+    wins_meta: list[tuple[int, float, float]],
+    min_run_sec: float = 1.0,
+) -> list[tuple[int, float, float]]:
+    """Turn the sub-window labels of one VAD segment into speaker runs.
+
+    Consecutive sub-windows with the same label form a run; runs shorter than
+    min_run_sec are dropped. Returns [(cluster, start, end), ...].
+    """
+    runs: list[list] = []
+    for i, l in zip(idx, lab):
+        ws, we = wins_meta[i][1], wins_meta[i][2]
+        if runs and runs[-1][0] == int(l):
+            runs[-1][2] = we
         else:
-            centroids.append(norm_emb)
-            counts.append(1)
-            labels.append(len(centroids) - 1)
+            runs.append([int(l), ws, we])
+    return [(c, ws, we) for c, ws, we in runs if we - ws >= min_run_sec]
 
-    return labels
+
+def _greedy_kmeans(X: np.ndarray, k: int, durations: np.ndarray | None = None) -> np.ndarray:
+    """Fallback when sklearn is unavailable: duration-weighted seeding + Lloyd iterations.
+
+    Plain farthest-point seeding latches onto any outlier window (a 0.4 s burst of
+    noise is "farthest" from everything), which would leave one centroid wasted on
+    it. Seeds are therefore picked among windows whose duration is at least
+    `--min-cluster-sec` / 10 when durations are given, and Lloyd iterations use
+    duration-weighted means.
+    """
+    n = len(X)
+    k = max(1, min(int(k), n))
+    w = np.ones(n, dtype=np.float64) if durations is None else np.asarray(durations, dtype=np.float64)
+    w = np.maximum(w, 1e-6)
+    eligible = np.ones(n, dtype=bool) if durations is None else (w >= max(1e-6, w.sum() * 0.01))
+    if not eligible.any():
+        eligible[:] = True
+    # First seed: the window closest to the duration-weighted mean (most "central").
+    mean = _l2_normalize((X * w[:, None]).sum(0))
+    sims = X @ mean
+    sims[~eligible] = -np.inf
+    seeds = [int(np.argmax(sims))]
+    while len(seeds) < k:
+        dist = np.min(np.stack([1.0 - X @ X[s] for s in seeds]), axis=0)
+        dist[~eligible] = -1.0
+        if dist.max() <= 0.0:
+            break
+        seeds.append(int(np.argmax(dist)))
+    cents = X[seeds].copy()
+    labels = np.zeros(n, dtype=int)
+    for _ in range(10):
+        labels = (X @ cents.T).argmax(1)
+        for c in range(len(seeds)):
+            m = labels == c
+            if m.any():
+                cents[c] = _l2_normalize((X[m] * w[m, None]).sum(0))
+    return (X @ cents.T).argmax(1)
 
 
 def merge_speaker_segments(
@@ -259,8 +394,12 @@ def merge_speaker_segments(
         else:
             cur["confidence"] = round(sum(confidences) / len(confidences), 4)
             merged.append(cur)
-            cur = dict(item)
-            confidences = [cur.pop("confidence", 1.0)]
+            cur = {key: item[key] for key in ("start", "end", "speaker") if key in item}
+            if "cluster" in item:
+                cur["cluster"] = item["cluster"]
+            if "is_known" in item:
+                cur["is_known"] = item["is_known"]
+            confidences = [item.get("confidence", 1.0)]
 
     cur["confidence"] = round(sum(confidences) / len(confidences), 4)
     merged.append(cur)
@@ -284,92 +423,98 @@ def diarize_audio(
     model_dir: Path,
     gallery_path: Path | None = None,
     save_gallery_flag: bool = False,
-    match_threshold: float = 0.65,
-    cluster_threshold: float = 0.65,
-    max_speakers: int | None = None,
-    window_sec: float = 1.5,
-    step_sec: float = 0.75,
-    max_gap: float = 0.6,
+    match_threshold: float = 0.55,
+    num_speakers: int = 2,
+    window_sec: float = 3.0,
+    step_sec: float = 1.5,
+    max_gap: float = 1.0,
     padding: float = 0.1,
+    min_segment_sec: float = 0.6,
+    merge_threshold: float = 0.80,
+    min_cluster_sec: float = 30.0,
     device: str = "auto",
 ) -> dict:
+    """V4: sub-window complete-linkage clustering + majority vote per VAD segment + voiceprint naming.
+
+    - Every VAD segment (>= min_segment_sec) is cut into window_sec sub-windows (hop step_sec)
+      that never cross the segment boundary; each sub-window gets one ECAPA-TDNN embedding.
+    - All sub-windows are clustered with complete-linkage agglomerative clustering (cosine);
+      near-identical centroids are merged, tiny clusters are absorbed.
+    - Each VAD segment is labelled by the majority of its sub-windows; long segments
+      containing several speakers are split at the label change points.
+    - Each cluster is matched at most once against the gallery (cosine >= match_threshold).
+    """
     audio = load_wav_mono_16k(audio_path)
     total_duration = len(audio) / SAMPLE_RATE
 
     speech_segments = _detect_speech_segments(audio)
-    chunks = _window_chunks(audio, speech_segments, window_sec=window_sec, step_sec=step_sec)
-    if not chunks:
-        return {"audio": str(audio_path), "duration": round(total_duration, 3), "segments": []}
-
     encoder = _load_ecapa_encoder(model_dir, device)
     gallery = load_gallery(gallery_path) if gallery_path else {}
 
-    embeddings = [_extract_embedding(encoder, chunk) for _, _, chunk in chunks]
+    segs = [(s, e) for s, e in speech_segments if e - s >= min_segment_sec]
+    if not segs:
+        return {"audio": str(audio_path), "duration": round(total_duration, 3), "segments": []}
 
+    # Sub-windows: (segment index, start, end)
+    wins_meta: list[tuple[int, float, float]] = []
+    wins_audio: list[np.ndarray] = []
+    for si, (a, b) in enumerate(segs):
+        for ws, we in _sub_windows(a, b, window_sec, step_sec):
+            wins_meta.append((si, ws, we))
+            wins_audio.append(audio[int(ws * SAMPLE_RATE):int(we * SAMPLE_RATE)])
+
+    X = _embed_variable_length(encoder, wins_audio)
+    win_durs = np.array([we - ws for _, ws, we in wins_meta], dtype=np.float64)
+    k = max(1, min(int(num_speakers), len(X)))
+    labels, cents = _cluster_windows(X, k, merge_threshold, min_cluster_sec, win_durs)
+    n_clusters = len(cents)
+
+    # Per-segment runs; split long segments at label change points.
     window_results: list[dict] = []
-    unknown_indices: list[int] = []
-    unknown_embeddings: list[np.ndarray] = []
+    for si, (a, b) in enumerate(segs):
+        idx = [i for i, m in enumerate(wins_meta) if m[0] == si]
+        for c, ws, we in _runs_from_labels(idx, labels[idx], wins_meta):
+            window_results.append(
+                {"start": float(ws), "end": float(we), "speaker": int(c), "confidence": 1.0, "cluster": int(c)}
+            )
 
-    for idx, ((start_s, end_s, _), emb) in enumerate(zip(chunks, embeddings)):
-        best_name = None
-        best_sim = -1.0
-        for name, info in gallery.items():
-            sim = _cosine_similarity(emb, info["embedding"])
-            if sim > best_sim:
-                best_sim = sim
-                best_name = name
-
-        if best_name is not None and best_sim >= match_threshold:
-            window_results.append({
-                "start": start_s,
-                "end": end_s,
-                "speaker": best_name,
-                "is_known": True,
-                "confidence": round(best_sim, 4),
-            })
-        else:
-            unknown_indices.append(idx)
-            unknown_embeddings.append(emb)
-            window_results.append({
-                "start": start_s,
-                "end": end_s,
-                "speaker": "",
-                "is_known": False,
-                "confidence": 1.0,
-            })
-
-    if unknown_embeddings:
-        cluster_ids = cluster_embeddings(
-            unknown_embeddings,
-            similarity_threshold=cluster_threshold,
-            max_speakers=max_speakers,
+    # Name each cluster at most once from the gallery (greedy by similarity).
+    names: dict[int, str] = {}
+    if gallery:
+        gnames = list(gallery)
+        gal = np.stack([gallery[n]["embedding"] for n in gnames])
+        pairs = sorted(
+            ((float(cents[c] @ gal[g]), c, g) for c in range(n_clusters) for g in range(len(gnames))),
+            key=lambda t: -t[0],
         )
-        cluster_embs: dict[int, list[tuple[np.ndarray, float]]] = {}
-        for pos, cid in zip(unknown_indices, cluster_ids):
-            spk_label = f"SPEAKER_{cid:02d}"
-            window_results[pos]["speaker"] = spk_label
-            dur = window_results[pos]["end"] - window_results[pos]["start"]
-            cluster_embs.setdefault(cid, []).append((embeddings[pos], dur))
+        used_c, used_g = set(), set()
+        for sim, c, g in pairs:
+            if c in used_c or g in used_g or sim < match_threshold:
+                continue
+            names[c] = gnames[g]
+            used_c.add(c)
+            used_g.add(g)
 
-        if save_gallery_flag and gallery_path:
-            for cid, items in cluster_embs.items():
-                spk_label = f"SPEAKER_{cid:02d}"
-                mean_emb = _l2_normalize(np.mean([e for e, _ in items], axis=0))
-                total_dur = sum(d for _, d in items)
-                update_gallery_entry(gallery, spk_label, mean_emb, total_dur)
+    for c in range(n_clusters):
+        names.setdefault(c, f"SPEAKER_{c:02d}")
 
     if save_gallery_flag and gallery_path:
+        for c in range(n_clusters):
+            if names[c].startswith("SPEAKER_"):
+                update_gallery_entry(gallery, names[c], cents[c], float(win_durs[labels == c].sum()))
         save_gallery(gallery_path, gallery)
 
-    merged = merge_speaker_segments(
-        window_results,
-        max_gap=max_gap,
-        padding=padding,
-        total_duration=total_duration,
-    )
+    # Remap speaker ids to names, then merge consecutive windows of the same speaker.
+    for r in window_results:
+        r["speaker"] = names[r["speaker"]]
+    merged = merge_speaker_segments(window_results, max_gap=max_gap, padding=padding,
+                                    total_duration=total_duration)
     return {
         "audio": str(audio_path),
         "duration": round(total_duration, 3),
+        "method": "v4-subwindow",
+        "speakers": {names[c]: {"cluster": c, "total_sec": round(float(win_durs[labels == c].sum()), 3)}
+                     for c in range(n_clusters)},
         "segments": merged,
     }
 
@@ -383,14 +528,14 @@ def enroll_speaker(
 ) -> None:
     audio = load_wav_mono_16k(audio_path)
     speech_segments = _detect_speech_segments(audio)
-    chunks = _window_chunks(audio, speech_segments)
-    if not chunks:
+    segs = [(s, e) for s, e in speech_segments if e - s >= 0.6]
+    if not segs:
         fail(f"未在音频中检测到有效人声：{audio_path}")
 
     encoder = _load_ecapa_encoder(model_dir, device)
-    embs = [_extract_embedding(encoder, chunk) for _, _, chunk in chunks]
+    embs = [_segment_embedding(encoder, audio, s, e, 3.0, 1.0) for s, e in segs]
     mean_emb = _l2_normalize(np.mean(embs, axis=0))
-    total_dur = sum(end_s - start_s for start_s, end_s, _ in chunks)
+    total_dur = sum(e - s for s, e in segs)
 
     gallery = load_gallery(gallery_path)
     update_gallery_entry(gallery, name, mean_emb, total_dur)
@@ -415,9 +560,16 @@ def main():
     )
     parser.add_argument("--save-gallery", action="store_true", help="将本次聚类出的新说话人声纹落盘到声纹库")
     parser.add_argument("--enroll", help="注册已知说话人声纹，格式: 姓名=音频路径")
-    parser.add_argument("--match-threshold", type=float, default=0.65, help="声纹库余弦相似度匹配阈值")
-    parser.add_argument("--cluster-threshold", type=float, default=0.65, help="未知说话人聚类余弦相似度阈值")
-    parser.add_argument("--max-speakers", type=int, default=None, help="最大说话人数上限")
+    parser.add_argument("--match-threshold", type=float, default=0.55,
+                        help="簇质心与声纹库余弦相似度匹配阈值（默认 0.55）")
+    parser.add_argument("--num-speakers", type=int, default=2, help="说话人数 k（默认 2）")
+    parser.add_argument("--window-sec", type=float, default=3.0, help="子窗时长（秒）")
+    parser.add_argument("--step-sec", type=float, default=1.5, help="子窗滑动步长（秒）")
+    parser.add_argument("--merge-threshold", type=float, default=0.80,
+                        help="质心余弦相似度高于此值的簇将被合并（默认 0.80）")
+    parser.add_argument("--min-cluster-sec", type=float, default=30.0,
+                        help="总时长低于此值的簇并入最近邻（默认 30s）")
+    parser.add_argument("--min-segment-sec", type=float, default=0.6, help="参与聚类的最短 VAD 段时长")
     parser.add_argument("--device", default="auto", choices=["auto", "cpu", "cuda"], help="推理设备")
     args = parser.parse_args()
 
@@ -447,12 +599,18 @@ def main():
         gallery_path=gallery_path,
         save_gallery_flag=args.save_gallery,
         match_threshold=args.match_threshold,
-        cluster_threshold=args.cluster_threshold,
-        max_speakers=args.max_speakers,
+        num_speakers=args.num_speakers,
+        window_sec=args.window_sec,
+        step_sec=args.step_sec,
+        merge_threshold=args.merge_threshold,
+        min_cluster_sec=args.min_cluster_sec,
+        min_segment_sec=args.min_segment_sec,
         device=args.device,
     )
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+    for name, info in result.get("speakers", {}).items():
+        print(f"  {name}: 簇 {info['cluster']}，共 {info['total_sec']:.0f}s")
     print(f"说话人分析完成：共 {len(result['segments'])} 个片段 -> {out_path}")
 
 
