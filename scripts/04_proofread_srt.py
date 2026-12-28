@@ -12,14 +12,15 @@ from pykakasi import kakasi
 from tqdm import tqdm
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from common import (Cue, complete_numbers, env, fail, load_env,  # noqa: E402
-                    format_ts, merge_bilingual, parse_srt, write_srt)
+from common import (Cue, complete_numbers, env, fail, load_env, load_terms_file,  # noqa: E402
+                    format_ts, merge_bilingual, numbered_subset, parse_srt,
+                    read_srt_file, timestamp_seconds, write_srt)
 
 _PROOFREAD_SYSTEM_PROMPT = (
     "你是日语广播字幕校对员。根据日文原文校对中文初译，确保准确、自然、适合字幕阅读，"
     "纠正明显的日语转录错误，不要臆造原文没有的内容；"
     "并在所提供条目范围内统一人物称谓、专有名词和语气。"
-    "重点核对人名、地名、机构/节目名等实体，以及可能的误听、误抄、张冠李戴、漏词和添词。"
+    "重点核对人名、地名、机构/节目名等实体，允许使用互联网搜索以获取相关信息，并识别发现以及可能的误听、误抄、张冠李戴、漏词和添词。"
     "允许将相邻字幕合并，也允许删除确认是识别幻觉或无效噪声的字幕；"
     "合并仅限同一句话内的相邻条目，且合并后总时长不超过 8 秒，"
     "不要跨越停顿、换人或话题转换合并；单条字幕时长尽量不超过 8 秒。"
@@ -293,7 +294,7 @@ def deepseek_refine(ja_batch, zh_batch, numbers, base_url, key, model,
             })
             context = (
                 "\n相邻日文上下文（仅供理解，不要翻译或输出）：\n"
-                + _numbered_subset(ja_batch, context_numbers)
+                + numbered_subset(ja_batch, context_numbers)
                 if context_numbers else ""
             )
             user_prompt = (
@@ -386,19 +387,12 @@ def _complete_proofread(numbers, request):
     return sorted(rows, key=lambda row: row.indices[0])
 
 
-def _numbered_subset(items, numbers):
-    return "\n".join(
-        f"{i}\t{items[i - 1].replace(chr(10), ' ')}"
-        for i in numbers
-    )
-
-
 def _cue_span(cues, numbers):
     """Duration in seconds covered by the given (sorted, contiguous) cue numbers."""
     if not cues or not numbers:
         return None
-    start = _timestamp_seconds(cues[numbers[0] - 1].start)
-    end = _timestamp_seconds(cues[numbers[-1] - 1].end)
+    start = timestamp_seconds(cues[numbers[0] - 1].start)
+    end = timestamp_seconds(cues[numbers[-1] - 1].end)
     return end - start
 
 
@@ -517,7 +511,7 @@ def _restore_speaker_labels_by_cue(cues, labels, source_cues, fallback_segs=None
     When nothing votes, fall back to the diarization timeline, then to no label.
     """
     numbered = [
-        (index, _timestamp_seconds(cue.start), _timestamp_seconds(cue.end))
+        (index, timestamp_seconds(cue.start), timestamp_seconds(cue.end))
         for index, cue in enumerate(source_cues, start=1)
     ]
     restored = []
@@ -525,7 +519,7 @@ def _restore_speaker_labels_by_cue(cues, labels, source_cues, fallback_segs=None
         lines = cue.text.split("\n")
         ja = _SPEAKER_PREFIX.sub("", lines[0]).strip() if lines else ""
         name = None
-        start, end = _timestamp_seconds(cue.start), _timestamp_seconds(cue.end)
+        start, end = timestamp_seconds(cue.start), timestamp_seconds(cue.end)
         votes = {}
         for number, s, e in numbered:
             mid = (s + e) / 2
@@ -562,7 +556,7 @@ def _restore_speaker_labels(cues, speaker_segs, keep=True):
             continue
         ja = lines[0]
         if keep:
-            name = speaker_at(speaker_segs, _timestamp_seconds(cue.start), _timestamp_seconds(cue.end))
+            name = speaker_at(speaker_segs, timestamp_seconds(cue.start), timestamp_seconds(cue.end))
             lines[0] = _with_speaker_prefix(ja, name)
         else:
             lines[0] = _SPEAKER_PREFIX.sub("", ja).strip()
@@ -774,7 +768,7 @@ def deepseek_translate(ja_batch, base_url, key, model, max_lines=200,
                 ("\n用户自定义要求：\n" + custom_prompt.strip()
                  if custom_prompt.strip() else "")
                 + f"\n只翻译以下带编号的日文字幕，编号为：{', '.join(map(str, target))}。\n"
-                "待翻译字幕：\n" + _numbered_subset(ja_batch, target)
+                "待翻译字幕：\n" + numbered_subset(ja_batch, target)
             )
             return _deepseek_request(
                 _TRANSLATION_SYSTEM_PROMPT, user_prompt, base_url, key, model,
@@ -782,12 +776,6 @@ def deepseek_translate(ja_batch, base_url, key, model, max_lines=200,
 
         translations.extend(complete_numbers(numbers, request, "翻译校对"))
     return translations
-
-
-def _timestamp_seconds(value):
-    hours, minutes, rest = value.split(":")
-    seconds, millis = rest.split(",")
-    return int(hours) * 3600 + int(minutes) * 60 + int(seconds) + int(millis) / 1000
 
 
 def _merge_short_cues(cues, translations, max_chars=12, max_gap=0.5, max_group=3):
@@ -801,8 +789,8 @@ def _merge_short_cues(cues, translations, max_chars=12, max_gap=0.5, max_group=3
         can_merge = False
         if current and len(current) < max_group:
             previous = current[-1][0]
-            gap = _timestamp_seconds(cue.start) - _timestamp_seconds(previous.end)
-            duration = _timestamp_seconds(cue.end) - _timestamp_seconds(current[0][0].start)
+            gap = timestamp_seconds(cue.start) - timestamp_seconds(previous.end)
+            duration = timestamp_seconds(cue.end) - timestamp_seconds(current[0][0].start)
             can_merge = (
                 len(cue.text.replace("\n", "").strip()) <= max_chars
                 and all(len(c.text.replace("\n", "").strip()) <= max_chars
@@ -925,7 +913,7 @@ def lyrics_cues(lines, source_cues):
     if not lines:
         return [], []
     source_end = max(
-        (_timestamp_seconds(cue.end) for cue in source_cues),
+        (timestamp_seconds(cue.end) for cue in source_cues),
         default=0.0,
     )
     cues = []
@@ -1031,25 +1019,8 @@ def main(argv=None):
         if not reference_path.is_file():
             fail(f"找不到背景参考文件: {reference_path}")
         reference = reference_path.read_text(encoding="utf-8")
-    terms = {}
-    if args.terms_file:
-        terms_path = Path(args.terms_file)
-        if not terms_path.is_file():
-            fail(f"找不到术语表文件: {terms_path}")
-        try:
-            terms = json.loads(terms_path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeError, json.JSONDecodeError) as e:
-            fail(f"术语表读取失败: {e}")
-        if not isinstance(terms, dict) or any(
-                not isinstance(source_term, str)
-                or not source_term.strip()
-                or not isinstance(expected_translation, str)
-                or not expected_translation.strip()
-                for source_term, expected_translation in terms.items()):
-            fail("术语表必须是“原文字符串: 译文字符串”的 JSON 对象")
-    cues = parse_srt(src.read_text(encoding="utf-8"))
-    if not cues:
-        fail("SRT 中没有字幕")
+    terms = load_terms_file(args.terms_file) if args.terms_file else {}
+    cues = read_srt_file(src, "日文 SRT")
     speaker_names = None
     if args.speakers_json:
         speakers_path = Path(args.speakers_json)
@@ -1063,7 +1034,7 @@ def main(argv=None):
         for cue in cues:
             name = speaker_at(
                 speaker_segs,
-                _timestamp_seconds(cue.start), _timestamp_seconds(cue.end))
+                timestamp_seconds(cue.start), timestamp_seconds(cue.end))
             speaker_names.append(name)
         labelled = sum(1 for n in speaker_names if n)
         print(f"说话人标签：{labelled}/{len(cues)} 条字幕已标注，"
@@ -1091,7 +1062,7 @@ def main(argv=None):
         if speaker_names is not None:
             speaker_names = [
                 speaker_at(speaker_segs,
-                           _timestamp_seconds(cue.start), _timestamp_seconds(cue.end))
+                           timestamp_seconds(cue.start), timestamp_seconds(cue.end))
                 for cue in cues
             ]
     token_usage = None if args.no_token_usage else _TokenUsage()

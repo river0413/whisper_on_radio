@@ -297,25 +297,25 @@ python scripts\04_proofread_srt.py --help
 
 ```powershell
 # 系统播放音频 (--source-type loopback) 回环采集与本地文件/网络流/设备采集
-python scripts\live_translate.py --source-type loopback default
+python scripts\07_live_translate.py --source-type loopback default
 
 # ASR 与翻译 LLM 同时指定在 GPU 上运行（8GB 显存实测合计约 3.7GB）
-python scripts\live_translate.py --source-type loopback default `
+python scripts\07_live_translate.py --source-type loopback default `
   --device cuda --ollama-num-gpu 99
 
 # 仅 CPU 运行
-python scripts\live_translate.py --source-type loopback default `
+python scripts\07_live_translate.py --source-type loopback default `
   --device cpu --ollama-num-gpu 0
 
 # 回放 ASR/字幕 JSON（缺少中文的条目会自动翻译）
-python scripts\live_translate.py ".\work\asr.json" --source-type json `
+python scripts\07_live_translate.py ".\work\asr.json" --source-type json `
   --ollama-num-gpu 99 --emit-events
 
 # 列出可用的系统播放输出设备
-python scripts\live_translate.py --list-loopback
+python scripts\07_live_translate.py --list-loopback
 
 # 本地文件按实时倍速模拟播放
-python scripts\live_translate.py ".\radio.mp3" --source-type file --pace 1.0
+python scripts\07_live_translate.py ".\radio.mp3" --source-type file --pace 1.0
 ```
 
 - **系统播放音频 (`--source-type loopback`)**：在 Windows 上通过 `soundcard` 的 WASAPI Loopback 录制所选播放设备的输出，只包含系统播放的声音，不会采集麦克风。依赖已列入 `requirements.txt`（`pip install -r requirements.txt`）。
@@ -325,6 +325,7 @@ python scripts\live_translate.py ".\radio.mp3" --source-type file --pace 1.0
 - **翻译延迟优化**：实时翻译默认单句流式（`--stream`、`--translate-batch 1`），启动时后台预热模型（`--warmup`），并保持 `num_ctx`、`num_gpu`、采样参数完全固定，避免 Ollama 因 runner 参数变化反复重载模型；模型常驻时间由 `--keep-alive`（或 `OLLAMA_KEEP_ALIVE`，默认 `30m`）控制；相同日文句会直接命中译文缓存。本机 RTX 5060 8GB 实测首字约 30–80ms，单句完成约 60–150ms（此前每次 5–6 秒主要来自 `num_ctx` 动态变化触发模型重载）。
 - **ASR 提速**：实时页默认使用 6 秒滑动窗口 + 2 秒重叠（更新间隔约 4 秒），`Beam` 默认 1（greedy，最快；精度优先可设 5），`temperature=0` 避免低置信回退多次解码。命令行对应 `--window-seconds 6 --beam-size 1 --temperature 0`。本机 RTX 5060 实测 `large-v3-turbo` 单窗推理：6 秒音频 beam1 约 0.47–0.88 秒，beam5 约 0.56–1.0 秒；首次出字幕从约 10 秒提前到约 7 秒。原始推理已接近该模型在 GPU 上的下限（约 0.5 秒/窗），若要进一步降低识别延迟，可减少 `--window-seconds`（如 4 秒，但句子上下文更短）或换更小的 Whisper 模型；在 RTX 5060 上 `int8_float16` 会触发 `CUBLAS_STATUS_NOT_SUPPORTED`，请继续使用 `float16`。
 - GUI 的实时模式默认选中“系统播放音频 (仅系统声音)”，可在下拉框切换“跟随系统默认输出”或具体扬声器/耳机；`gui.py` 的悬浮字幕按钮可随时开关透明字幕窗。
+- GUI 会启用 Windows Per-Monitor DPI 感知，随系统缩放自动调整窗口、字体和控件间距；长工具栏在窄窗口中自动换行，标签页过高时可滚动。实时悬浮字幕也会跟随当前显示器的 DPI 与工作区动态调整，跨屏后重新计算字体、工具栏行数和窗口位置。所有选择框统一使用黑色实心方块作为选中标记。
 
 ## 合成带字幕的视频
 

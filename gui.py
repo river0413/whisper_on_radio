@@ -17,31 +17,520 @@ import sys
 import threading
 import urllib.error
 import urllib.request
+import ctypes
 from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 
 ROOT = Path(__file__).resolve().parent
 RUN_ALL = ROOT / "run_all.ps1"
-LIVE_SCRIPT = ROOT / "scripts" / "live_translate.py"
+LIVE_SCRIPT = ROOT / "scripts" / "07_live_translate.py"
 WORK_DIR = ROOT / "work"
 
 PALETTE = {
-    "bg": "#F3F5F8",
+    "bg": "#F3F6FA",
     "card": "#FFFFFF",
-    "border": "#DCE2EC",
+    "border": "#D9E2EF",
+    "border_strong": "#B9C7DA",
     "text": "#0F172A",
     "muted": "#64748B",
     "accent": "#2563EB",
     "accent_hover": "#1D4ED8",
+    "accent_soft": "#EFF6FF",
     "danger": "#DC2626",
     "danger_hover": "#B91C1C",
     "success": "#059669",
+    "success_soft": "#ECFDF5",
     "warning": "#D97706",
+    "warning_soft": "#FFF7ED",
+    "danger_soft": "#FEF2F2",
     "sub_bg": "#F8FAFC",
     "log_bg": "#0F172A",
     "log_fg": "#E2E8F0",
 }
+
+UI_FONT_FAMILY = "Microsoft YaHei UI"
+MONO_FONT_FAMILY = "Consolas"
+
+
+class _WinRect(ctypes.Structure):
+    _fields_ = [
+        ("left", ctypes.c_long),
+        ("top", ctypes.c_long),
+        ("right", ctypes.c_long),
+        ("bottom", ctypes.c_long),
+    ]
+
+
+class _WinMonitorInfo(ctypes.Structure):
+    _fields_ = [
+        ("cb_size", ctypes.c_ulong),
+        ("monitor", _WinRect),
+        ("work", _WinRect),
+        ("flags", ctypes.c_ulong),
+    ]
+
+
+def _scaled(value: float, factor: float) -> int:
+    return max(1, int(round(value * factor)))
+
+
+def enable_windows_dpi_awareness() -> bool:
+    """Enable Per-Monitor DPI awareness before Tk creates its first window."""
+    if sys.platform != "win32":
+        return False
+
+    try:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        set_context = getattr(user32, "SetProcessDpiAwarenessContext", None)
+        if set_context is not None:
+            set_context.argtypes = [ctypes.c_void_p]
+            set_context.restype = ctypes.c_bool
+            if set_context(ctypes.c_void_p(-4)):
+                return True
+
+        shcore = ctypes.WinDLL("shcore", use_last_error=True)
+        set_awareness = getattr(shcore, "SetProcessDpiAwareness", None)
+        if set_awareness is not None:
+            set_awareness.argtypes = [ctypes.c_int]
+            set_awareness.restype = ctypes.c_long
+            return set_awareness(2) == 0
+    except (AttributeError, OSError, TypeError):
+        return False
+    return False
+
+
+def get_window_dpi(window: tk.Misc) -> float:
+    if sys.platform == "win32":
+        try:
+            window.update_idletasks()
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            get_dpi = getattr(user32, "GetDpiForWindow", None)
+            if get_dpi is not None:
+                get_dpi.argtypes = [ctypes.c_void_p]
+                get_dpi.restype = ctypes.c_uint
+                dpi = int(get_dpi(ctypes.c_void_p(window.winfo_id())))
+                if dpi > 0:
+                    return float(dpi)
+        except (AttributeError, OSError, TypeError, tk.TclError):
+            pass
+    try:
+        return float(window.winfo_fpixels("1i"))
+    except tk.TclError:
+        return 96.0
+
+
+def get_window_monitor_metrics(
+    window: tk.Misc,
+) -> tuple[tuple[int, int, int, int], float]:
+    """Return the nearest monitor work area and the window's current DPI."""
+    dpi = get_window_dpi(window)
+    if sys.platform == "win32":
+        try:
+            window.update_idletasks()
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            monitor_from_window = getattr(user32, "MonitorFromWindow", None)
+            get_monitor_info = getattr(user32, "GetMonitorInfoW", None)
+            if monitor_from_window is not None and get_monitor_info is not None:
+                monitor_from_window.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+                monitor_from_window.restype = ctypes.c_void_p
+                get_monitor_info.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.POINTER(_WinMonitorInfo),
+                ]
+                get_monitor_info.restype = ctypes.c_int
+                monitor = monitor_from_window(
+                    ctypes.c_void_p(window.winfo_id()),
+                    ctypes.c_ulong(2),
+                )
+                info = _WinMonitorInfo()
+                info.cb_size = ctypes.sizeof(_WinMonitorInfo)
+                if monitor and get_monitor_info(monitor, ctypes.byref(info)):
+                    return (
+                        (
+                            int(info.work.left),
+                            int(info.work.top),
+                            int(info.work.right),
+                            int(info.work.bottom),
+                        ),
+                        dpi,
+                    )
+        except (AttributeError, OSError, TypeError, tk.TclError):
+            pass
+
+    try:
+        return (
+            (
+                0,
+                0,
+                max(1, int(window.winfo_screenwidth())),
+                max(1, int(window.winfo_screenheight())),
+            ),
+            dpi,
+        )
+    except tk.TclError:
+        return (0, 0, 1, 1), dpi
+
+
+def fit_window_to_display(
+    screen_width: int,
+    screen_height: int,
+    dpi: float,
+    *,
+    base_width: int = 1120,
+    base_height: int = 820,
+    base_min_width: int = 960,
+    base_min_height: int = 700,
+) -> tuple[int, int, int, int]:
+    """Return a DPI-scaled, screen-clamped window and minimum size."""
+    factor = max(0.85, min(dpi / 96.0, 3.0))
+    max_width = max(640, int(screen_width * 0.94))
+    max_height = max(480, int(screen_height * 0.90))
+    width = min(_scaled(base_width, factor), max_width, max(1, screen_width))
+    height = min(_scaled(base_height, factor), max_height, max(1, screen_height))
+    min_width = min(_scaled(base_min_width, factor), width)
+    min_height = min(_scaled(base_min_height, factor), height)
+    return width, height, min_width, min_height
+
+
+def fit_overlay_to_display(
+    screen_width: int,
+    screen_height: int,
+    dpi: float,
+) -> tuple[int, int]:
+    """Return a high-DPI overlay size constrained to one monitor."""
+    factor = max(0.85, min(dpi / 96.0, 3.0))
+    screen_width = max(1, screen_width)
+    screen_height = max(1, screen_height)
+    max_width = max(1, min(screen_width, int(screen_width * 0.94)))
+    max_height = max(1, min(screen_height, int(screen_height * 0.40)))
+    minimum_width = min(_scaled(620, factor), max_width)
+    width = min(max(minimum_width, _scaled(920, factor)), max_width)
+    height = min(_scaled(178, factor), max_height)
+    return width, height
+
+
+def position_overlay(
+    bounds: tuple[int, int, int, int],
+    width: int,
+    height: int,
+    dpi: float,
+) -> tuple[int, int]:
+    """Choose a centered, bottom-biased location inside a monitor work area."""
+    left, top, right, bottom = bounds
+    factor = max(0.85, min(dpi / 96.0, 3.0))
+    width = min(max(1, width), max(1, right - left))
+    height = min(max(1, height), max(1, bottom - top))
+    bottom_margin = min(_scaled(90, factor), max(0, (bottom - top - height) // 2))
+    x = left + max(0, (right - left - width) // 2)
+    y = top + max(_scaled(24, factor), bottom - top - height - bottom_margin)
+    y = min(max(top, y), bottom - height)
+    return x, y
+
+
+def overlay_font_size(base_size: int, dpi: float, root_dpi: float) -> int:
+    """Scale overlay point sizes relative to the Tcl interpreter's root DPI."""
+    if root_dpi <= 0:
+        root_dpi = 96.0
+    return max(6, int(round(base_size * max(0.35, min(dpi / root_dpi, 3.0)))))
+
+
+class BlockCheckbutton(tk.Frame):
+    """Compact checkbox whose selected mark is a solid black square."""
+
+    def __init__(
+        self,
+        master: tk.Misc,
+        *,
+        text: str,
+        variable: tk.BooleanVar,
+        scale: float = 1.0,
+        command=None,
+        background: str = PALETTE["card"],
+        foreground: str = PALETTE["text"],
+        font=None,
+        state: str = tk.NORMAL,
+    ) -> None:
+        super().__init__(
+            master,
+            bg=background,
+            bd=0,
+            highlightthickness=0,
+            takefocus=1,
+            cursor="hand2",
+        )
+        self.variable = variable
+        self.command = command
+        self._background = background
+        self._foreground = foreground
+        self._state = state
+        self._scale = max(0.85, scale)
+        self._hovered = False
+        self._focused = False
+        self._trace_id = self.variable.trace_add("write", self._redraw_from_trace)
+
+        self.indicator = tk.Canvas(
+            self,
+            width=_scaled(16, self._scale),
+            height=_scaled(16, self._scale),
+            bg=background,
+            bd=0,
+            highlightthickness=0,
+            takefocus=0,
+            cursor="hand2",
+        )
+        self.indicator.pack(side=tk.LEFT)
+        self.label = tk.Label(
+            self,
+            text=text,
+            bg=background,
+            fg=foreground,
+            bd=0,
+            font=font or (UI_FONT_FAMILY, 9),
+            cursor="hand2",
+            takefocus=0,
+        )
+        self.label.pack(side=tk.LEFT, padx=(_scaled(6, self._scale), 0))
+
+        for widget in (self, self.indicator, self.label):
+            widget.bind("<Button-1>", self._on_click, add="+")
+            widget.bind("<Enter>", self._on_enter, add="+")
+            widget.bind("<Leave>", self._on_leave, add="+")
+        self.bind("<space>", self._on_keyboard_toggle)
+        self.bind("<Return>", self._on_keyboard_toggle)
+        self.bind("<FocusIn>", self._on_focus_in)
+        self.bind("<FocusOut>", self._on_focus_out)
+        self.bind("<Destroy>", self._on_destroy, add="+")
+        self._draw()
+
+    def set_scale(self, scale: float) -> None:
+        self._scale = max(0.85, scale)
+        self.indicator.configure(
+            width=_scaled(16, self._scale),
+            height=_scaled(16, self._scale),
+        )
+        self.label.pack_configure(padx=(_scaled(6, self._scale), 0))
+        self._draw()
+
+    def invoke(self) -> bool:
+        if self._state == tk.DISABLED:
+            return False
+        self.variable.set(not bool(self.variable.get()))
+        if self.command is not None:
+            self.command()
+        return True
+
+    def _redraw_from_trace(self, *_args) -> None:
+        if self.winfo_exists():
+            self._draw()
+
+    def _draw(self) -> None:
+        size = _scaled(16, self._scale)
+        inset = max(1, _scaled(1, self._scale))
+        mark = max(inset + 2, _scaled(4, self._scale))
+        checked = bool(self.variable.get())
+        border = PALETTE["accent"] if checked or self._hovered or self._focused else PALETTE["border_strong"]
+        line_width = max(1, _scaled(1, self._scale))
+        self.indicator.delete("all")
+        self.indicator.create_rectangle(
+            inset,
+            inset,
+            size - inset,
+            size - inset,
+            fill="#FFFFFF",
+            outline=border,
+            width=line_width,
+        )
+        if checked:
+            self.indicator.create_rectangle(
+                mark,
+                mark,
+                size - mark,
+                size - mark,
+                fill="#0B0F19",
+                outline="#0B0F19",
+            )
+
+    def _on_click(self, _event: tk.Event) -> str:
+        self.focus_set()
+        self.invoke()
+        return "break"
+
+    def _on_keyboard_toggle(self, _event: tk.Event) -> str:
+        self.invoke()
+        return "break"
+
+    def _on_enter(self, _event: tk.Event) -> None:
+        if self._state != tk.DISABLED:
+            self._hovered = True
+            self._draw()
+
+    def _on_leave(self, _event: tk.Event) -> None:
+        self._hovered = False
+        self._draw()
+
+    def _on_focus_in(self, _event: tk.Event) -> None:
+        self._focused = True
+        self._draw()
+
+    def _on_focus_out(self, _event: tk.Event) -> None:
+        self._focused = False
+        self._draw()
+
+    def _on_destroy(self, event: tk.Event) -> None:
+        if event.widget is self:
+            try:
+                self.variable.trace_remove("write", self._trace_id)
+            except (tk.TclError, ValueError):
+                pass
+
+
+class FlowFrame(ttk.Frame):
+    """A horizontal container that wraps its children when space is limited."""
+
+    def __init__(
+        self,
+        master: tk.Misc,
+        *,
+        style: str = "Card.TFrame",
+        scale: float = 1.0,
+        gap_x: int = 12,
+        gap_y: int = 7,
+    ) -> None:
+        super().__init__(master, style=style)
+        self._scale = max(0.85, scale)
+        self._base_gap_x = gap_x
+        self._base_gap_y = gap_y
+        self._items: list[tk.Widget] = []
+        self._reflow_job: str | None = None
+        self.bind("<Configure>", self._schedule_reflow)
+        self.after_idle(self._schedule_reflow)
+
+    def add(self, widget: tk.Widget) -> tk.Widget:
+        self._items.append(widget)
+        widget.place(x=0, y=0)
+        self._schedule_reflow()
+        return widget
+
+    def set_scale(self, scale: float) -> None:
+        self._scale = max(0.85, scale)
+        self._schedule_reflow()
+
+    def _schedule_reflow(self, _event: tk.Event | None = None) -> None:
+        if self._reflow_job is None:
+            self._reflow_job = self.after_idle(self._reflow)
+
+    def _reflow(self) -> None:
+        self._reflow_job = None
+        if not self.winfo_exists():
+            return
+        available = self.winfo_width()
+        if available <= 1:
+            return
+        gap_x = _scaled(self._base_gap_x, self._scale)
+        gap_y = _scaled(self._base_gap_y, self._scale)
+        x = 0
+        y = 0
+        row_height = 0
+        for widget in self._items:
+            width = max(1, widget.winfo_reqwidth())
+            height = max(1, widget.winfo_reqheight())
+            if x and x + width > available:
+                x = 0
+                y += row_height + gap_y
+                row_height = 0
+            widget.place(x=x, y=y)
+            x += width + gap_x
+            row_height = max(row_height, height)
+        required_height = max(1, y + row_height)
+        if self.winfo_reqheight() != required_height:
+            self.configure(height=required_height)
+
+
+class ScrollableFrame(ttk.Frame):
+    """Tab content with a compact vertical scrollbar for zoomed displays."""
+
+    def __init__(self, master: tk.Misc, *, style: str = "App.TFrame", scale: float = 1.0) -> None:
+        super().__init__(master, style=style)
+        self._refresh_job: str | None = None
+        self._scrollbar_visible = False
+        self._scale = max(0.85, scale)
+        self.rowconfigure(0, weight=1)
+        self.columnconfigure(0, weight=1)
+
+        self.canvas = tk.Canvas(
+            self,
+            bg=PALETTE["bg"],
+            bd=0,
+            highlightthickness=0,
+            takefocus=0,
+        )
+        self.canvas.grid(row=0, column=0, sticky=tk.NSEW)
+        self.scrollbar = ttk.Scrollbar(
+            self,
+            orient=tk.VERTICAL,
+            command=self.canvas.yview,
+            style="Modern.Vertical.TScrollbar",
+        )
+        self.canvas.configure(yscrollcommand=self.scrollbar.set)
+        self.content = ttk.Frame(self.canvas, style=style)
+        self.content_window = self.canvas.create_window((0, 0), window=self.content, anchor=tk.NW)
+        self.content.bind("<Configure>", self._schedule_refresh, add="+")
+        self.canvas.bind("<Configure>", self._schedule_refresh, add="+")
+        self.bind("<Destroy>", self._on_destroy, add="+")
+        self._wheel_bind = self.winfo_toplevel().bind("<MouseWheel>", self._on_mousewheel, add="+")
+
+    def set_scale(self, scale: float) -> None:
+        self._scale = max(0.85, scale)
+        self._schedule_refresh()
+
+    def _schedule_refresh(self, _event: tk.Event | None = None) -> None:
+        if self._refresh_job is None:
+            self._refresh_job = self.after_idle(self._refresh_geometry)
+
+    def _refresh_geometry(self) -> None:
+        self._refresh_job = None
+        if not self.winfo_exists():
+            return
+        canvas_width = max(1, self.canvas.winfo_width())
+        canvas_height = max(1, self.canvas.winfo_height())
+        self.canvas.itemconfigure(self.content_window, width=canvas_width)
+        requested_height = max(1, self.content.winfo_reqheight())
+        target_height = max(canvas_height, requested_height)
+        self.canvas.itemconfigure(self.content_window, height=target_height)
+        self.canvas.configure(scrollregion=(0, 0, canvas_width, target_height))
+        needs_scrollbar = requested_height > canvas_height + 1
+        if needs_scrollbar != self._scrollbar_visible:
+            self._scrollbar_visible = needs_scrollbar
+            if needs_scrollbar:
+                self.scrollbar.grid(row=0, column=1, sticky=tk.NS, padx=(_scaled(2, self._scale), 0))
+            else:
+                self.scrollbar.grid_remove()
+
+    def _on_mousewheel(self, event: tk.Event) -> str | None:
+        if not self.winfo_ismapped():
+            return None
+        target = self.winfo_containing(event.x_root, event.y_root)
+        if target is None or isinstance(target, (tk.Text, tk.Listbox)):
+            return None
+        ancestor: tk.Misc | None = target
+        while ancestor is not None and ancestor is not self:
+            ancestor = getattr(ancestor, "master", None)
+        if ancestor is not self or not self._scrollbar_visible:
+            return None
+        delta = int(event.delta)
+        steps = -1 if delta > 0 else 1
+        if abs(delta) >= 120:
+            steps = -int(round(delta / 120))
+        self.canvas.yview_scroll(steps, "units")
+        return "break"
+
+    def _on_destroy(self, event: tk.Event) -> None:
+        if event.widget is self and self._wheel_bind:
+            try:
+                self.winfo_toplevel().unbind("<MouseWheel>", self._wheel_bind)
+            except tk.TclError:
+                pass
 
 
 def parse_dotenv(path: Path) -> dict[str, str]:
@@ -90,6 +579,8 @@ class SubtitleOverlay(tk.Toplevel):
 
     def __init__(self, master: tk.Tk, on_close) -> None:
         super().__init__(master)
+        self.withdraw()
+        self.pack_propagate(False)
         self._on_close = on_close
         self._drag_x = 0
         self._drag_y = 0
@@ -97,69 +588,120 @@ class SubtitleOverlay(tk.Toplevel):
         self._alpha = 0.78
         self._history: list[dict[str, object]] = []
         self._draft_text = ""
+        self._root_dpi = max(
+            72.0,
+            float(getattr(master, "dpi", get_window_dpi(master))),
+        )
+        self._monitor_bounds, self._dpi = get_window_monitor_metrics(self)
+        self._ui_scale = max(0.85, min(self._dpi / 96.0, 3.0))
+        self._monitor_job: str | None = None
+        self._layout_job: str | None = None
+        self._target_width: int | None = None
+        self._overlay_buttons: list[tk.Button] = []
 
         self.overrideredirect(True)
         self.attributes("-topmost", True)
         self.configure(bg="#0B1120")
+        ttk.Style(self).configure("Overlay.TFrame", background="#1E293B")
 
-        sw = self.winfo_screenwidth()
-        sh = self.winfo_screenheight()
-        w = min(920, max(620, int(sw * 0.62)))
-        h = 165
-        x = (sw - w) // 2
-        y = max(40, sh - h - 90)
+        monitor_left, monitor_top, monitor_right, monitor_bottom = self._monitor_bounds
+        w, h = fit_overlay_to_display(
+            monitor_right - monitor_left,
+            monitor_bottom - monitor_top,
+            self._dpi,
+        )
+        x, y = position_overlay(self._monitor_bounds, w, h, self._dpi)
+        self._target_width = w
         self.geometry(f"{w}x{h}+{x}+{y}")
 
-        # 顶部精简拖拽与控制条
-        self.topbar = tk.Frame(self, bg="#1E293B", height=26)
+        self.topbar = FlowFrame(
+            self,
+            style="Overlay.TFrame",
+            scale=self._ui_scale,
+            gap_x=8,
+            gap_y=4,
+        )
         self.topbar.pack(fill=tk.X, side=tk.TOP)
 
         self.lbl_grip = tk.Label(
-            self.topbar, text="⠿ 拖拽移动 · 实时悬浮字幕",
-            bg="#1E293B", fg="#94A3B8", font=("Microsoft YaHei UI", 8),
+            self.topbar,
+            text="⠿ 拖拽移动 · 实时悬浮字幕",
+            bg="#1E293B",
+            fg="#A8B4C7",
+            font=self._font(8),
         )
-        self.lbl_grip.pack(side=tk.LEFT, padx=8, pady=2)
+        self.topbar.add(self.lbl_grip)
 
-        btn_cfg = dict(bg="#334155", fg="#E2E8F0", bd=0, relief="flat",
-                       font=("Microsoft YaHei UI", 8), padx=6, pady=1, cursor="hand2")
-        tk.Button(self.topbar, text="✕", command=self.close,
-                  bg="#991B1B", fg="#FFFFFF", bd=0, relief="flat",
-                  font=("Microsoft YaHei UI", 8, "bold"), padx=7, pady=1, cursor="hand2").pack(side=tk.RIGHT, padx=4, pady=2)
-        tk.Button(self.topbar, text="透明+", command=lambda: self._adjust_alpha(-0.1), **btn_cfg).pack(
-            side=tk.RIGHT, padx=2, pady=2)
-        tk.Button(self.topbar, text="透明-", command=lambda: self._adjust_alpha(0.1), **btn_cfg).pack(
-            side=tk.RIGHT, padx=2, pady=2)
-        self.chk_pure = tk.Checkbutton(
-            self.topbar, text="纯透明无底色", variable=self._pure_transparent,
-            command=self._apply_transparency, bg="#1E293B", fg="#E2E8F0",
-            selectcolor="#0F172A", activebackground="#1E293B", activeforeground="#FFFFFF",
-            font=("Microsoft YaHei UI", 8), bd=0,
+        self.chk_pure = BlockCheckbutton(
+            self.topbar,
+            text="纯透明无底色",
+            variable=self._pure_transparent,
+            command=self._apply_transparency,
+            background="#1E293B",
+            foreground="#E2E8F0",
+            font=self._font(8),
+            scale=self._ui_scale,
         )
         if sys.platform == "win32":
-            self.chk_pure.pack(side=tk.RIGHT, padx=6)
+            self.topbar.add(self.chk_pure)
 
-        # 字幕内容区
-        self.body = tk.Frame(self, bg="#0B1120", padx=16, pady=8)
+        self.btn_more_transparent = self._make_toolbar_button(
+            "透明+",
+            lambda: self._adjust_alpha(-0.1),
+        )
+        self.btn_less_transparent = self._make_toolbar_button(
+            "透明-",
+            lambda: self._adjust_alpha(0.1),
+        )
+        self.btn_close = self._make_toolbar_button(
+            "✕ 关闭",
+            self.close,
+            background="#991B1B",
+            foreground="#FFFFFF",
+            bold=True,
+        )
+
+        self.body = tk.Frame(
+            self,
+            bg="#0B1120",
+            padx=_scaled(16, self._ui_scale),
+            pady=_scaled(8, self._ui_scale),
+        )
         self.body.pack(fill=tk.BOTH, expand=True)
 
         self.lbl_ja = tk.Label(
-            self.body, text="等待实时日语识别...",
-            bg="#0B1120", fg="#F8FAFC", font=("Microsoft YaHei UI", 13, "bold"),
-            justify=tk.CENTER, anchor="center", wraplength=w - 40,
+            self.body,
+            text="等待实时日语识别...",
+            bg="#0B1120",
+            fg="#F8FAFC",
+            font=self._font(13, "bold"),
+            justify=tk.CENTER,
+            anchor="center",
+            wraplength=w - _scaled(40, self._ui_scale),
         )
-        self.lbl_ja.pack(fill=tk.X, pady=(2, 4))
+        self.lbl_ja.pack(fill=tk.X, pady=(_scaled(2, self._ui_scale), _scaled(4, self._ui_scale)))
 
         self.lbl_zh = tk.Label(
-            self.body, text="",
-            bg="#0B1120", fg="#38BDF8", font=("Microsoft YaHei UI", 15, "bold"),
-            justify=tk.CENTER, anchor="center", wraplength=w - 40,
+            self.body,
+            text="",
+            bg="#0B1120",
+            fg="#38BDF8",
+            font=self._font(15, "bold"),
+            justify=tk.CENTER,
+            anchor="center",
+            wraplength=w - _scaled(40, self._ui_scale),
         )
-        self.lbl_zh.pack(fill=tk.X, pady=(0, 4))
+        self.lbl_zh.pack(fill=tk.X, pady=(0, _scaled(4, self._ui_scale)))
 
         self.lbl_draft = tk.Label(
-            self.body, text="",
-            bg="#0B1120", fg="#94A3B8", font=("Microsoft YaHei UI", 10, "italic"),
-            justify=tk.CENTER, anchor="center", wraplength=w - 40,
+            self.body,
+            text="",
+            bg="#0B1120",
+            fg="#A8B4C7",
+            font=self._font(10, "italic"),
+            justify=tk.CENTER,
+            anchor="center",
+            wraplength=w - _scaled(40, self._ui_scale),
         )
         self.lbl_draft.pack(fill=tk.X)
 
@@ -167,7 +709,46 @@ class SubtitleOverlay(tk.Toplevel):
             widget.bind("<ButtonPress-1>", self._start_drag)
             widget.bind("<B1-Motion>", self._on_drag)
         self.bind("<Configure>", self._on_resize)
+        self.bind("<Destroy>", self._on_destroy, add="+")
         self._apply_transparency()
+        self.after_idle(self._apply_ui_scale)
+        self.after_idle(self._schedule_monitor_refresh)
+        self.deiconify()
+
+    def _font(self, base_size: int, *modifiers: str) -> tuple:
+        return (
+            UI_FONT_FAMILY,
+            overlay_font_size(base_size, self._dpi, self._root_dpi),
+            *modifiers,
+        )
+
+    def _make_toolbar_button(
+        self,
+        text: str,
+        command,
+        *,
+        background: str = "#334155",
+        foreground: str = "#E2E8F0",
+        bold: bool = False,
+    ) -> tk.Button:
+        button = tk.Button(
+            self.topbar,
+            text=text,
+            command=command,
+            bg=background,
+            fg=foreground,
+            activebackground="#475569",
+            activeforeground="#FFFFFF",
+            bd=0,
+            relief="flat",
+            font=self._font(8, *(("bold",) if bold else ())),
+            padx=_scaled(6, self._ui_scale),
+            pady=_scaled(2, self._ui_scale),
+            cursor="hand2",
+        )
+        self._overlay_buttons.append(button)
+        self.topbar.add(button)
+        return button
 
     def _start_drag(self, event: tk.Event) -> None:
         self._drag_x = event.x_root - self.winfo_x()
@@ -179,10 +760,150 @@ class SubtitleOverlay(tk.Toplevel):
         self.geometry(f"+{x}+{y}")
 
     def _on_resize(self, event: tk.Event) -> None:
-        wrap = max(320, event.width - 40)
+        if self._target_width is not None and event.width == self._target_width:
+            self._target_width = None
+        wrap = max(_scaled(120, self._ui_scale), event.width - _scaled(32, self._ui_scale))
         self.lbl_ja.configure(wraplength=wrap)
         self.lbl_zh.configure(wraplength=wrap)
         self.lbl_draft.configure(wraplength=wrap)
+        self._schedule_layout_adjust()
+        self._schedule_monitor_refresh()
+
+    def _schedule_monitor_refresh(self) -> None:
+        if self._monitor_job is not None:
+            try:
+                self.after_cancel(self._monitor_job)
+            except tk.TclError:
+                pass
+        try:
+            self._monitor_job = self.after(160, self._refresh_monitor)
+        except tk.TclError:
+            self._monitor_job = None
+
+    def _refresh_monitor(self) -> None:
+        self._monitor_job = None
+        if not self.winfo_exists():
+            return
+        bounds, dpi = get_window_monitor_metrics(self)
+        if (
+            abs(dpi - self._dpi) < 2.0
+            and bounds == self._monitor_bounds
+        ):
+            self._clamp_to_monitor()
+            return
+
+        old_x = self.winfo_x()
+        old_y = self.winfo_y()
+        old_width = self.winfo_width()
+        old_height = self.winfo_height()
+        center_x = old_x + old_width / 2
+        center_y = old_y + old_height / 2
+
+        self._monitor_bounds = bounds
+        self._dpi = dpi
+        self._ui_scale = max(0.85, min(dpi / 96.0, 3.0))
+        self._apply_ui_scale()
+
+        monitor_width = max(1, bounds[2] - bounds[0])
+        monitor_height = max(1, bounds[3] - bounds[1])
+        width, height = fit_overlay_to_display(monitor_width, monitor_height, dpi)
+        x = int(round(center_x - width / 2))
+        y = int(round(center_y - height / 2))
+        x = min(max(bounds[0], x), bounds[2] - width)
+        y = min(max(bounds[1], y), bounds[3] - height)
+        self._target_width = width
+        self.geometry(f"{width}x{height}+{x}+{y}")
+        self._schedule_layout_adjust()
+
+    def _clamp_to_monitor(self) -> None:
+        left, top, right, bottom = self._monitor_bounds
+        width = min(self.winfo_width(), max(1, right - left))
+        height = min(self.winfo_height(), max(1, bottom - top))
+        x = min(max(left, self.winfo_x()), right - width)
+        y = min(max(top, self.winfo_y()), bottom - height)
+        if (
+            (width, height, x, y)
+            != (self.winfo_width(), self.winfo_height(), self.winfo_x(), self.winfo_y())
+        ):
+            self.geometry(f"{width}x{height}+{x}+{y}")
+
+    def _apply_ui_scale(self) -> None:
+        if not self.winfo_exists():
+            return
+        scale = self._ui_scale
+        self.topbar.set_scale(scale)
+        self.chk_pure.set_scale(scale)
+        self.lbl_grip.configure(font=self._font(8))
+        self.chk_pure.label.configure(font=self._font(8))
+        for button in self._overlay_buttons:
+            bold = button in (self.btn_close,)
+            button.configure(
+                font=self._font(8, *(("bold",) if bold else ())),
+                padx=_scaled(6, scale),
+                pady=_scaled(2, scale),
+            )
+        self.body.configure(
+            padx=_scaled(16, scale),
+            pady=_scaled(8, scale),
+        )
+        self.lbl_ja.configure(font=self._font(13, "bold"))
+        self.lbl_zh.configure(font=self._font(15, "bold"))
+        self.lbl_draft.configure(font=self._font(10, "italic"))
+        self.lbl_ja.pack_configure(pady=(_scaled(2, scale), _scaled(4, scale)))
+        self.lbl_zh.pack_configure(pady=(0, _scaled(4, scale)))
+        self._schedule_layout_adjust()
+
+    def _schedule_layout_adjust(self) -> None:
+        if self._layout_job is not None:
+            try:
+                self.after_cancel(self._layout_job)
+            except tk.TclError:
+                pass
+        try:
+            self._layout_job = self.after_idle(self._adjust_content_height)
+        except tk.TclError:
+            self._layout_job = None
+
+    def _adjust_content_height(self) -> None:
+        self._layout_job = None
+        if not self.winfo_exists() or self.winfo_width() <= 1:
+            return
+        width = self._target_width or self.winfo_width()
+        wrap = max(_scaled(120, self._ui_scale), width - _scaled(32, self._ui_scale))
+        self.lbl_ja.configure(wraplength=wrap)
+        self.lbl_zh.configure(wraplength=wrap)
+        self.lbl_draft.configure(wraplength=wrap)
+
+        left, top, right, bottom = self._monitor_bounds
+        _, base_height = fit_overlay_to_display(
+            max(1, right - left),
+            max(1, bottom - top),
+            self._dpi,
+        )
+        requested = self.topbar.winfo_reqheight() + self.body.winfo_reqheight()
+        maximum = min(bottom - top, max(base_height, int((bottom - top) * 0.50)))
+        target_height = min(max(base_height, requested), maximum)
+        if (
+            abs(target_height - self.winfo_height()) <= 2
+            and abs(width - self.winfo_width()) <= 1
+        ):
+            return
+        x = min(max(left, self.winfo_x()), right - width)
+        y = min(
+            max(top, self.winfo_y()),
+            bottom - target_height,
+        )
+        self.geometry(f"{width}x{target_height}+{x}+{y}")
+
+    def _on_destroy(self, event: tk.Event) -> None:
+        if event.widget is not self:
+            return
+        for job in (self._monitor_job, self._layout_job):
+            if job is not None:
+                try:
+                    self.after_cancel(job)
+                except tk.TclError:
+                    pass
 
     def _adjust_alpha(self, delta: float) -> None:
         self._alpha = max(0.25, min(0.95, round(self._alpha + delta, 2)))
@@ -210,6 +931,7 @@ class SubtitleOverlay(tk.Toplevel):
     def set_draft(self, ja: str) -> None:
         self._draft_text = ja.strip()
         self.lbl_draft.configure(text=f"… {self._draft_text}" if self._draft_text else "")
+        self._schedule_layout_adjust()
 
     def add_final(self, cue_id: int, ja: str) -> None:
         self._draft_text = ""
@@ -252,6 +974,7 @@ class SubtitleOverlay(tk.Toplevel):
         self.lbl_ja.configure(text="等待实时日语识别...")
         self.lbl_zh.configure(text="")
         self.lbl_draft.configure(text="")
+        self._schedule_layout_adjust()
 
     def _refresh(self) -> None:
         if not self._history:
@@ -260,18 +983,36 @@ class SubtitleOverlay(tk.Toplevel):
         self.lbl_ja.configure(text=str(latest["ja"]))
         self.lbl_zh.configure(text=str(latest["zh"]))
         self.lbl_draft.configure(text=f"… {self._draft_text}" if self._draft_text else "")
+        self._schedule_layout_adjust()
 
     def close(self) -> None:
         self._on_close()
+        for job in (self._monitor_job, self._layout_job):
+            if job is not None:
+                try:
+                    self.after_cancel(job)
+                except tk.TclError:
+                    pass
         self.destroy()
 
 
 class RadioConsoleApp(tk.Tk):
     def __init__(self) -> None:
+        self._dpi_awareness_enabled = enable_windows_dpi_awareness()
         super().__init__()
+        self.dpi = get_window_dpi(self)
+        self.ui_scale = max(0.85, min(self.dpi / 96.0, 3.0))
+        self.tk.call("tk", "scaling", self.dpi / 72.0)
         self.title("Whisper on Radio · 日语广播实时翻译与字幕控制台")
-        self.geometry("1120x820")
-        self.minsize(960, 700)
+        width, height, min_width, min_height = fit_window_to_display(
+            self.winfo_screenwidth(),
+            self.winfo_screenheight(),
+            self.dpi,
+        )
+        x = max(0, (self.winfo_screenwidth() - width) // 2)
+        y = max(0, (self.winfo_screenheight() - height) // 2)
+        self.geometry(f"{width}x{height}+{x}+{y}")
+        self.minsize(min_width, min_height)
         self.configure(bg=PALETTE["bg"])
 
         self.log_queue: queue.Queue[tuple[str, object]] = queue.Queue()
@@ -291,16 +1032,19 @@ class RadioConsoleApp(tk.Tk):
         self._init_vars()
         self._build_ui()
         self.reload_config()
-        self.check_services()
         self.after(80, self._poll_queue)
+
+    def _s(self, value: float) -> int:
+        return _scaled(value, self.ui_scale)
 
     def _setup_styles(self) -> None:
         style = ttk.Style(self)
         style.theme_use("clam")
+        self.style = style
 
-        font_base = ("Microsoft YaHei UI", 9)
-        font_bold = ("Microsoft YaHei UI", 9, "bold")
-        font_title = ("Microsoft YaHei UI", 14, "bold")
+        font_base = (UI_FONT_FAMILY, 9)
+        font_bold = (UI_FONT_FAMILY, 9, "bold")
+        font_title = (UI_FONT_FAMILY, 18, "bold")
 
         style.configure(".", font=font_base, background=PALETTE["bg"], foreground=PALETTE["text"])
         style.configure("App.TFrame", background=PALETTE["bg"])
@@ -311,8 +1055,30 @@ class RadioConsoleApp(tk.Tk):
         style.configure("CardTitle.TLabel", font=font_bold, background=PALETTE["card"], foreground=PALETTE["text"])
         style.configure("Card.TLabel", font=font_base, background=PALETTE["card"], foreground=PALETTE["text"])
         style.configure("Muted.TLabel", font=font_base, background=PALETTE["card"], foreground=PALETTE["muted"])
-        style.configure("Card.TCheckbutton", background=PALETTE["card"], foreground=PALETTE["text"])
         style.configure("Card.TRadiobutton", background=PALETTE["card"], foreground=PALETTE["text"])
+        style.configure(
+            "TEntry",
+            fieldbackground="#FFFFFF",
+            bordercolor=PALETTE["border"],
+            lightcolor=PALETTE["border"],
+            darkcolor=PALETTE["border"],
+            padding=(self._s(7), self._s(5)),
+        )
+        style.configure(
+            "TCombobox",
+            fieldbackground="#FFFFFF",
+            bordercolor=PALETTE["border"],
+            lightcolor=PALETTE["border"],
+            darkcolor=PALETTE["border"],
+            arrowsize=self._s(13),
+            padding=(self._s(7), self._s(5)),
+        )
+        style.map(
+            "TEntry",
+            bordercolor=[("focus", PALETTE["accent"]), ("disabled", PALETTE["border"])],
+            lightcolor=[("focus", PALETTE["accent"])],
+            darkcolor=[("focus", PALETTE["accent"])],
+        )
 
         style.configure(
             "Primary.TButton",
@@ -320,7 +1086,7 @@ class RadioConsoleApp(tk.Tk):
             background=PALETTE["accent"],
             foreground="#FFFFFF",
             borderwidth=0,
-            padding=(14, 7),
+            padding=(self._s(14), self._s(8)),
         )
         style.map("Primary.TButton",
                   background=[("active", PALETTE["accent_hover"]), ("disabled", "#94A3B8")],
@@ -332,7 +1098,7 @@ class RadioConsoleApp(tk.Tk):
             background=PALETTE["danger"],
             foreground="#FFFFFF",
             borderwidth=0,
-            padding=(12, 7),
+            padding=(self._s(12), self._s(8)),
         )
         style.map("Danger.TButton",
                   background=[("active", PALETTE["danger_hover"]), ("disabled", "#CBD5E1")],
@@ -344,26 +1110,56 @@ class RadioConsoleApp(tk.Tk):
             background="#E2E8F0",
             foreground=PALETTE["text"],
             borderwidth=0,
-            padding=(10, 6),
+            padding=(self._s(11), self._s(7)),
         )
-        style.map("Secondary.TButton", background=[("active", "#CBD5E1")])
+        style.map(
+            "Secondary.TButton",
+            background=[("active", "#CBD5E1"), ("pressed", "#94A3B8")],
+            foreground=[("disabled", "#94A3B8")],
+        )
 
         style.configure("TNotebook", background=PALETTE["bg"], borderwidth=0)
-        style.configure("TNotebook.Tab", font=font_bold, padding=(16, 8), background="#E2E8F0", foreground=PALETTE["muted"])
+        style.configure(
+            "TNotebook.Tab",
+            font=font_bold,
+            padding=(self._s(18), self._s(9)),
+            background="#E2E8F0",
+            foreground=PALETTE["muted"],
+        )
         style.map("TNotebook.Tab",
                   background=[("selected", PALETTE["card"])],
                   foreground=[("selected", PALETTE["accent"])])
 
-        style.configure("Modern.Horizontal.TProgressbar",
-                        troughcolor="#E2E8F0", background=PALETTE["accent"], thickness=8, borderwidth=0)
+        style.configure(
+            "Modern.Horizontal.TProgressbar",
+            troughcolor="#E2E8F0",
+            background=PALETTE["accent"],
+            thickness=self._s(8),
+            borderwidth=0,
+        )
+        style.configure(
+            "Modern.Vertical.TScrollbar",
+            troughcolor=PALETTE["bg"],
+            background="#CBD5E1",
+            bordercolor=PALETTE["bg"],
+            arrowcolor=PALETTE["muted"],
+            arrowsize=self._s(10),
+        )
+        style.map("Modern.Vertical.TScrollbar", background=[("active", "#94A3B8")])
 
     def _make_card(self, parent: tk.Widget, title: str | None = None,
                    padding: tuple[int, int] = (14, 10)) -> ttk.Frame:
-        outer = ttk.Frame(parent, style="CardBorder.TFrame", padding=1)
-        inner = ttk.Frame(outer, style="Card.TFrame", padding=padding)
+        outer = ttk.Frame(parent, style="CardBorder.TFrame", padding=self._s(1))
+        inner = ttk.Frame(
+            outer,
+            style="Card.TFrame",
+            padding=tuple(self._s(value) for value in padding),
+        )
         inner.pack(fill=tk.BOTH, expand=True)
         if title:
-            ttk.Label(inner, text=title, style="CardTitle.TLabel").pack(anchor=tk.W, pady=(0, 8))
+            ttk.Label(inner, text=title, style="CardTitle.TLabel").pack(
+                anchor=tk.W, pady=(0, self._s(8))
+            )
         return inner
 
     def _init_vars(self) -> None:
@@ -418,12 +1214,16 @@ class RadioConsoleApp(tk.Tk):
         self.status_labels: dict[str, tk.Label] = {}
 
     def _build_ui(self) -> None:
-        container = ttk.Frame(self, style="App.TFrame", padding=(16, 12))
+        container = ttk.Frame(
+            self,
+            style="App.TFrame",
+            padding=(self._s(18), self._s(14)),
+        )
         container.pack(fill=tk.BOTH, expand=True)
 
         # 顶部标题与服务状态栏
         header = ttk.Frame(container, style="App.TFrame")
-        header.pack(fill=tk.X, pady=(0, 10))
+        header.pack(fill=tk.X, pady=(0, self._s(12)))
 
         title_col = ttk.Frame(header, style="App.TFrame")
         title_col.pack(side=tk.LEFT)
@@ -432,15 +1232,15 @@ class RadioConsoleApp(tk.Tk):
                   style="HeaderSub.TLabel").pack(anchor=tk.W)
 
         btn_col = ttk.Frame(header, style="App.TFrame")
-        btn_col.pack(side=tk.RIGHT)
+        btn_col.pack(side=tk.RIGHT, anchor=tk.S)
         ttk.Button(btn_col, text="重载 .env", style="Secondary.TButton", command=self.reload_config).pack(
-            side=tk.RIGHT, padx=(6, 0))
+            side=tk.RIGHT, padx=(self._s(7), 0))
         ttk.Button(btn_col, text="刷新状态", style="Secondary.TButton", command=self.check_services).pack(
             side=tk.RIGHT)
 
         # 服务状态胶囊卡片
-        status_card = self._make_card(container, padding=(12, 8))
-        status_card.master.pack(fill=tk.X, pady=(0, 10))
+        status_card = self._make_card(container, padding=(14, 8))
+        status_card.master.pack(fill=tk.X, pady=(0, self._s(12)))
 
         items = [
             ("main", "主 Python", self.var_status_main_py),
@@ -449,23 +1249,41 @@ class RadioConsoleApp(tk.Tk):
             ("ollama", "Ollama", self.var_status_ollama),
             ("deepseek", "DeepSeek", self.var_status_deepseek),
         ]
-        for idx, (key, label, var) in enumerate(items):
-            cell = ttk.Frame(status_card, style="Card.TFrame")
-            cell.pack(side=tk.LEFT, padx=(0, 18))
-            ttk.Label(cell, text=f"{label}:", style="Muted.TLabel").pack(side=tk.LEFT, padx=(0, 4))
-            lbl = tk.Label(cell, textvariable=var, bg=PALETTE["card"], fg=PALETTE["muted"],
-                           font=("Microsoft YaHei UI", 9, "bold"))
+        status_flow = FlowFrame(status_card, style="Card.TFrame", scale=self.ui_scale, gap_x=18, gap_y=5)
+        status_flow.pack(fill=tk.X)
+        for key, label, var in items:
+            cell = ttk.Frame(status_flow, style="Card.TFrame")
+            ttk.Label(cell, text=f"{label}", style="Muted.TLabel").pack(
+                side=tk.LEFT, padx=(0, self._s(6))
+            )
+            lbl = tk.Label(
+                cell,
+                textvariable=var,
+                bg="#F1F5F9",
+                fg=PALETTE["muted"],
+                font=(UI_FONT_FAMILY, 8, "bold"),
+                bd=0,
+                padx=self._s(8),
+                pady=self._s(3),
+                highlightthickness=self._s(1),
+                highlightbackground="#E2E8F0",
+            )
             lbl.pack(side=tk.LEFT)
             self.status_labels[key] = lbl
+            status_flow.add(cell)
 
         # 模式切换 Notebook
         self.notebook = ttk.Notebook(container)
         self.notebook.pack(fill=tk.BOTH, expand=True)
 
-        self.tab_live = ttk.Frame(self.notebook, style="App.TFrame", padding=(0, 8, 0, 0))
-        self.tab_batch = ttk.Frame(self.notebook, style="App.TFrame", padding=(0, 8, 0, 0))
-        self.notebook.add(self.tab_live, text="  实时翻译 (Live)  ")
-        self.notebook.add(self.tab_batch, text="  离线批处理 (Batch)  ")
+        self.live_scroll = ScrollableFrame(self.notebook, style="App.TFrame", scale=self.ui_scale)
+        self.batch_scroll = ScrollableFrame(self.notebook, style="App.TFrame", scale=self.ui_scale)
+        self.tab_live = self.live_scroll.content
+        self.tab_batch = self.batch_scroll.content
+        self.tab_live.configure(padding=(0, self._s(8), 0, 0))
+        self.tab_batch.configure(padding=(0, self._s(8), 0, 0))
+        self.notebook.add(self.live_scroll, text="  实时翻译 (Live)  ")
+        self.notebook.add(self.batch_scroll, text="  离线批处理 (Batch)  ")
 
         self._build_live_tab(self.tab_live)
         self._build_batch_tab(self.tab_batch)
@@ -473,11 +1291,11 @@ class RadioConsoleApp(tk.Tk):
     def _build_live_tab(self, parent: ttk.Frame) -> None:
         # 1. 音频源与实时参数卡片
         src_card = self._make_card(parent, title="实时节目源与参数", padding=(14, 10))
-        src_card.master.pack(fill=tk.X, pady=(0, 10))
+        src_card.master.pack(fill=tk.X, pady=(0, self._s(10)))
 
-        mode_row = ttk.Frame(src_card, style="Card.TFrame")
-        mode_row.pack(fill=tk.X, pady=(0, 6))
-        ttk.Label(mode_row, text="输入模式:", style="Card.TLabel", width=12).pack(side=tk.LEFT)
+        mode_row = FlowFrame(src_card, style="Card.TFrame", scale=self.ui_scale, gap_x=12, gap_y=5)
+        mode_row.pack(fill=tk.X, pady=(0, self._s(7)))
+        mode_row.add(ttk.Label(mode_row, text="输入模式:", style="Card.TLabel", width=12))
         for val, text in (
             ("loopback", "系统播放音频 (仅系统声音)"),
             ("file", "本地文件 (边播边译)"),
@@ -485,60 +1303,125 @@ class RadioConsoleApp(tk.Tk):
             ("device", "本机录音设备"),
             ("json", "ASR JSON 回放"),
         ):
-            ttk.Radiobutton(mode_row, text=text, value=val, variable=self.var_live_source_type,
-                            style="Card.TRadiobutton", command=self._on_live_source_type_change).pack(
-                side=tk.LEFT, padx=(0, 12))
+            mode_row.add(
+                ttk.Radiobutton(
+                    mode_row,
+                    text=text,
+                    value=val,
+                    variable=self.var_live_source_type,
+                    style="Card.TRadiobutton",
+                    command=self._on_live_source_type_change,
+                )
+            )
 
         input_row = ttk.Frame(src_card, style="Card.TFrame")
-        input_row.pack(fill=tk.X, pady=(0, 8))
-        ttk.Label(input_row, text="音频源:", style="Card.TLabel", width=12).pack(side=tk.LEFT)
+        input_row.pack(fill=tk.X, pady=(0, self._s(9)))
+        input_row.columnconfigure(1, weight=1)
+        ttk.Label(input_row, text="音频源:", style="Card.TLabel", width=12).grid(
+            row=0, column=0, sticky=tk.W, padx=(0, self._s(6))
+        )
         self.live_source_combo = ttk.Combobox(input_row, textvariable=self.var_live_source)
-        self.live_source_combo.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 8))
-        self.btn_live_browse = ttk.Button(input_row, text="选择文件...", style="Secondary.TButton",
-                                          command=self._pick_live_source)
-        self.btn_live_browse.pack(side=tk.LEFT)
+        self.live_source_combo.grid(
+            row=0, column=1, sticky=tk.EW, padx=(0, self._s(8))
+        )
+        self.btn_live_browse = ttk.Button(
+            input_row,
+            text="选择文件...",
+            style="Secondary.TButton",
+            command=self._pick_live_source,
+        )
+        self.btn_live_browse.grid(row=0, column=2, sticky=tk.E)
 
-        opt_row = ttk.Frame(src_card, style="Card.TFrame")
+        opt_row = FlowFrame(src_card, style="Card.TFrame", scale=self.ui_scale, gap_x=18, gap_y=8)
         opt_row.pack(fill=tk.X)
-        ttk.Label(opt_row, text="快速翻译模型:", style="Muted.TLabel").pack(side=tk.LEFT)
-        ttk.Label(opt_row, textvariable=self.var_hy_model_fast, style="CardTitle.TLabel",
-                  foreground=PALETTE["accent"]).pack(side=tk.LEFT, padx=(4, 18))
+        model_group = ttk.Frame(opt_row, style="Card.TFrame")
+        ttk.Label(model_group, text="快速翻译模型:", style="Muted.TLabel").pack(side=tk.LEFT)
+        ttk.Label(
+            model_group,
+            textvariable=self.var_hy_model_fast,
+            style="CardTitle.TLabel",
+            foreground=PALETTE["accent"],
+        ).pack(side=tk.LEFT, padx=(self._s(5), 0))
+        opt_row.add(model_group)
 
-        ttk.Label(opt_row, text="窗口(秒):", style="Muted.TLabel").pack(side=tk.LEFT)
-        ttk.Entry(opt_row, textvariable=self.var_live_window, width=5).pack(side=tk.LEFT, padx=(4, 12))
-        ttk.Label(opt_row, text="重叠(秒):", style="Muted.TLabel").pack(side=tk.LEFT)
-        ttk.Entry(opt_row, textvariable=self.var_live_overlap, width=5).pack(side=tk.LEFT, padx=(4, 12))
-        ttk.Label(opt_row, text="Beam:", style="Muted.TLabel").pack(side=tk.LEFT)
-        ttk.Entry(opt_row, textvariable=self.var_live_beam, width=4).pack(side=tk.LEFT, padx=(4, 12))
-        ttk.Label(opt_row, text="文件倍速(0=全速):", style="Muted.TLabel").pack(side=tk.LEFT)
-        ttk.Entry(opt_row, textvariable=self.var_live_pace, width=5).pack(side=tk.LEFT, padx=(4, 12))
+        for label, variable, width in (
+            ("窗口(秒)", self.var_live_window, 5),
+            ("重叠(秒)", self.var_live_overlap, 5),
+            ("Beam", self.var_live_beam, 4),
+            ("文件倍速(0=全速)", self.var_live_pace, 5),
+        ):
+            group = ttk.Frame(opt_row, style="Card.TFrame")
+            ttk.Label(group, text=f"{label}:", style="Muted.TLabel").pack(side=tk.LEFT)
+            ttk.Entry(group, textvariable=variable, width=width).pack(
+                side=tk.LEFT, padx=(self._s(5), 0)
+            )
+            opt_row.add(group)
 
-        ttk.Label(opt_row, text="术语表/参考资料复用 Batch 页设置", style="Muted.TLabel").pack(side=tk.RIGHT)
+        tip_group = ttk.Frame(opt_row, style="Card.TFrame")
+        ttk.Label(
+            tip_group,
+            text="术语表 / 参考资料复用 Batch 页设置",
+            style="Muted.TLabel",
+        ).pack(side=tk.LEFT)
+        opt_row.add(tip_group)
 
-        gpu_row = ttk.Frame(src_card, style="Card.TFrame")
-        gpu_row.pack(fill=tk.X, pady=(6, 0))
-        ttk.Label(gpu_row, text="GPU 加速:", style="Muted.TLabel").pack(side=tk.LEFT)
-        ttk.Checkbutton(gpu_row, text="ASR (Whisper) 使用 GPU", variable=self.var_live_asr_gpu,
-                        style="Card.TCheckbutton").pack(side=tk.LEFT, padx=(8, 12))
-        ttk.Checkbutton(gpu_row, text="翻译 LLM (Ollama) 使用 GPU", variable=self.var_live_llm_gpu,
-                        style="Card.TCheckbutton").pack(side=tk.LEFT, padx=(0, 12))
-        ttk.Label(gpu_row, text="实际运行:", style="Muted.TLabel").pack(side=tk.LEFT)
+        gpu_row = FlowFrame(src_card, style="Card.TFrame", scale=self.ui_scale, gap_x=14, gap_y=7)
+        gpu_row.pack(fill=tk.X, pady=(self._s(8), 0))
+        gpu_row.add(ttk.Label(gpu_row, text="GPU 加速:", style="Muted.TLabel"))
+        gpu_row.add(
+            BlockCheckbutton(
+                gpu_row,
+                text="ASR (Whisper) 使用 GPU",
+                variable=self.var_live_asr_gpu,
+                scale=self.ui_scale,
+            )
+        )
+        gpu_row.add(
+            BlockCheckbutton(
+                gpu_row,
+                text="翻译 LLM (Ollama) 使用 GPU",
+                variable=self.var_live_llm_gpu,
+                scale=self.ui_scale,
+            )
+        )
+        gpu_state = ttk.Frame(gpu_row, style="Card.TFrame")
+        ttk.Label(gpu_state, text="实际运行:", style="Muted.TLabel").pack(side=tk.LEFT)
         self.lbl_live_gpu = ttk.Label(
-            gpu_row, textvariable=self.var_live_gpu_status, style="CardTitle.TLabel",
+            gpu_state,
+            textvariable=self.var_live_gpu_status,
+            style="CardTitle.TLabel",
             foreground=PALETTE["muted"],
         )
-        self.lbl_live_gpu.pack(side=tk.LEFT, padx=(4, 0))
+        self.lbl_live_gpu.pack(side=tk.LEFT, padx=(self._s(5), 0))
+        gpu_row.add(gpu_state)
 
         # 2. 控制栏与实时指标
         ctrl_card = self._make_card(parent, padding=(14, 8))
-        ctrl_card.master.pack(fill=tk.X, pady=(0, 10))
+        ctrl_card.master.pack(fill=tk.X, pady=(0, self._s(10)))
+        control_flow = FlowFrame(
+            ctrl_card,
+            style="Card.TFrame",
+            scale=self.ui_scale,
+            gap_x=10,
+            gap_y=8,
+        )
+        control_flow.pack(fill=tk.X)
 
-        self.btn_live_start = ttk.Button(ctrl_card, text="▶ 开始实时翻译", style="Primary.TButton",
-                                         command=self.start_live)
-        self.btn_live_start.pack(side=tk.LEFT, padx=(0, 8))
-        self.btn_live_stop = ttk.Button(ctrl_card, text="■ 停止", style="Danger.TButton",
-                                        command=self.stop_live, state=tk.DISABLED)
-        self.btn_live_stop.pack(side=tk.LEFT, padx=(0, 14))
+        self.btn_live_start = ttk.Button(
+            control_flow,
+            text="▶ 开始实时翻译",
+            style="Primary.TButton",
+            command=self.start_live,
+        )
+        control_flow.add(self.btn_live_start)
+        self.btn_live_stop = ttk.Button(
+            control_flow,
+            text="■ 停止",
+            style="Danger.TButton",
+            command=self.stop_live,
+            state=tk.DISABLED,
+        )
+        control_flow.add(self.btn_live_stop)
 
         for label, var in (
             ("状态", self.var_live_status),
@@ -547,54 +1430,106 @@ class RadioConsoleApp(tk.Tk):
             ("翻译延时(首/总)", self.var_live_trans_ms),
             ("队列积压", self.var_live_queue),
         ):
-            ttk.Label(ctrl_card, text=f"{label}:", style="Muted.TLabel").pack(side=tk.LEFT, padx=(4, 2))
-            ttk.Label(ctrl_card, textvariable=var, style="CardTitle.TLabel").pack(side=tk.LEFT, padx=(0, 10))
+            metric = ttk.Frame(control_flow, style="Card.TFrame")
+            ttk.Label(metric, text=f"{label}:", style="Muted.TLabel").pack(
+                side=tk.LEFT, padx=(0, self._s(3))
+            )
+            ttk.Label(metric, textvariable=var, style="CardTitle.TLabel").pack(side=tk.LEFT)
+            control_flow.add(metric)
 
-        ttk.Button(ctrl_card, text="打开双语 SRT", style="Secondary.TButton",
-                   command=self.open_live_srt).pack(side=tk.RIGHT, padx=(6, 0))
-        ttk.Button(ctrl_card, text="清空字幕", style="Secondary.TButton",
-                   command=self.clear_live_subtitles).pack(side=tk.RIGHT, padx=(6, 0))
-        self.btn_overlay = ttk.Button(ctrl_card, text="透明悬浮字幕", style="Secondary.TButton",
-                                      command=self.toggle_overlay)
-        self.btn_overlay.pack(side=tk.RIGHT, padx=(6, 0))
-        ttk.Checkbutton(ctrl_card, text="启动时悬浮", variable=self.var_live_overlay_auto,
-                        style="Card.TCheckbutton").pack(side=tk.RIGHT, padx=(0, 6))
-        ttk.Checkbutton(ctrl_card, text="自动滚动", variable=self.var_live_autoscroll,
-                        style="Card.TCheckbutton").pack(side=tk.RIGHT, padx=(0, 6))
+        control_flow.add(
+            BlockCheckbutton(
+                control_flow,
+                text="自动滚动",
+                variable=self.var_live_autoscroll,
+                scale=self.ui_scale,
+            )
+        )
+        control_flow.add(
+            BlockCheckbutton(
+                control_flow,
+                text="启动时悬浮",
+                variable=self.var_live_overlay_auto,
+                scale=self.ui_scale,
+            )
+        )
+        self.btn_overlay = ttk.Button(
+            control_flow,
+            text="透明悬浮字幕",
+            style="Secondary.TButton",
+            command=self.toggle_overlay,
+        )
+        control_flow.add(self.btn_overlay)
+        control_flow.add(
+            ttk.Button(
+                control_flow,
+                text="清空字幕",
+                style="Secondary.TButton",
+                command=self.clear_live_subtitles,
+            )
+        )
+        control_flow.add(
+            ttk.Button(
+                control_flow,
+                text="打开双语 SRT",
+                style="Secondary.TButton",
+                command=self.open_live_srt,
+            )
+        )
 
         # 3. 实时双语字幕主面板 + 底部精简状态日志
         sub_card = self._make_card(parent, title="实时双语字幕（[临时] 仅预览，[定稿] 自动送入快速翻译）", padding=(14, 10))
-        sub_card.master.pack(fill=tk.BOTH, expand=True, pady=(0, 8))
+        sub_card.master.pack(fill=tk.BOTH, expand=True, pady=(0, self._s(8)))
 
         self.live_text = scrolledtext.ScrolledText(
-            sub_card, wrap=tk.WORD, font=("Microsoft YaHei UI", 11),
+            sub_card,
+            height=13,
+            wrap=tk.WORD,
+            font=(UI_FONT_FAMILY, 11),
             bg=PALETTE["sub_bg"], fg=PALETTE["text"], relief="flat",
-            padx=12, pady=10, state=tk.DISABLED,
+            padx=self._s(13),
+            pady=self._s(10),
+            highlightthickness=self._s(1),
+            highlightbackground=PALETTE["border"],
+            highlightcolor=PALETTE["accent"],
+            state=tk.DISABLED,
         )
         self.live_text.pack(fill=tk.BOTH, expand=True)
-        self.live_text.tag_configure("ts", font=("Consolas", 9), foreground=PALETTE["muted"])
-        self.live_text.tag_configure("ja", font=("Microsoft YaHei UI", 11, "bold"), foreground=PALETTE["text"])
-        self.live_text.tag_configure("zh", font=("Microsoft YaHei UI", 11), foreground=PALETTE["accent"])
-        self.live_text.tag_configure("pending_zh", font=("Microsoft YaHei UI", 10, "italic"), foreground=PALETTE["muted"])
-        self.live_text.tag_configure("draft", font=("Microsoft YaHei UI", 10, "italic"), foreground="#64748B")
+        self.live_text.tag_configure("ts", font=(MONO_FONT_FAMILY, 9), foreground=PALETTE["muted"], spacing1=2)
+        self.live_text.tag_configure("ja", font=(UI_FONT_FAMILY, 11, "bold"), foreground=PALETTE["text"], spacing1=2)
+        self.live_text.tag_configure("zh", font=(UI_FONT_FAMILY, 11), foreground=PALETTE["accent"], spacing3=4)
+        self.live_text.tag_configure("pending_zh", font=(UI_FONT_FAMILY, 10, "italic"), foreground=PALETTE["muted"])
+        self.live_text.tag_configure("draft", font=(UI_FONT_FAMILY, 10, "italic"), foreground="#64748B")
 
         live_log_card = self._make_card(parent, padding=(10, 6))
         live_log_card.master.pack(fill=tk.X)
         live_log_head = ttk.Frame(live_log_card, style="Card.TFrame")
-        live_log_head.pack(fill=tk.X, pady=(0, 4))
+        live_log_head.pack(fill=tk.X, pady=(0, self._s(4)))
         ttk.Label(live_log_head, text="实时日志", style="Muted.TLabel").pack(side=tk.LEFT)
-        ttk.Button(live_log_head, text="打开字幕 JSON", style="Secondary.TButton",
-                   command=self.open_live_json).pack(side=tk.RIGHT)
+        ttk.Button(
+            live_log_head,
+            text="打开字幕 JSON",
+            style="Secondary.TButton",
+            command=self.open_live_json,
+        ).pack(side=tk.RIGHT)
         self.live_log = scrolledtext.ScrolledText(
-            live_log_card, height=4, wrap=tk.WORD, font=("Consolas", 9),
-            bg=PALETTE["log_bg"], fg=PALETTE["log_fg"], relief="flat", state=tk.DISABLED,
+            live_log_card,
+            height=4,
+            wrap=tk.WORD,
+            font=(MONO_FONT_FAMILY, 9),
+            bg=PALETTE["log_bg"],
+            fg=PALETTE["log_fg"],
+            relief="flat",
+            padx=self._s(10),
+            pady=self._s(6),
+            state=tk.DISABLED,
         )
         self.live_log.pack(fill=tk.X)
 
     def _build_batch_tab(self, parent: ttk.Frame) -> None:
         # 1. 音视频与辅助文件路径
         path_card = self._make_card(parent, title="音视频与辅助文件", padding=(14, 10))
-        path_card.master.pack(fill=tk.X, pady=(0, 10))
+        path_card.master.pack(fill=tk.X, pady=(0, self._s(10)))
 
         grid_frame = ttk.Frame(path_card, style="Card.TFrame")
         grid_frame.pack(fill=tk.X)
@@ -612,82 +1547,210 @@ class RadioConsoleApp(tk.Tk):
 
         # 2. 运行参数
         cfg_card = self._make_card(parent, title="批处理配置与运行参数（从 .env 读取）", padding=(14, 10))
-        cfg_card.master.pack(fill=tk.X, pady=(0, 10))
+        cfg_card.master.pack(fill=tk.X, pady=(0, self._s(10)))
+        cfg_flow = FlowFrame(cfg_card, style="Card.TFrame", scale=self.ui_scale, gap_x=18, gap_y=9)
+        cfg_flow.pack(fill=tk.X)
 
-        cfg_grid = ttk.Frame(cfg_card, style="Card.TFrame")
-        cfg_grid.pack(fill=tk.X)
+        asr_group = ttk.Frame(cfg_flow, style="Card.TFrame")
+        ttk.Label(asr_group, text="ASR 后端:", style="Card.TLabel").pack(side=tk.LEFT)
+        ttk.Combobox(
+            asr_group,
+            textvariable=self.var_backend,
+            values=("whisper", "qwen3"),
+            state="readonly",
+            width=12,
+        ).pack(side=tk.LEFT, padx=(self._s(5), 0))
+        cfg_flow.add(asr_group)
 
-        ttk.Label(cfg_grid, text="ASR 后端:", style="Card.TLabel").grid(row=0, column=0, sticky=tk.W, padx=4, pady=3)
-        ttk.Combobox(cfg_grid, textvariable=self.var_backend, values=("whisper", "qwen3"),
-                     state="readonly", width=12).grid(row=0, column=1, sticky=tk.W, padx=4, pady=3)
+        thinking_group = ttk.Frame(cfg_flow, style="Card.TFrame")
+        ttk.Label(thinking_group, text="校对推理:", style="Card.TLabel").pack(side=tk.LEFT)
+        ttk.Combobox(
+            thinking_group,
+            textvariable=self.var_thinking,
+            values=("auto", "disabled"),
+            state="readonly",
+            width=12,
+        ).pack(side=tk.LEFT, padx=(self._s(5), 0))
+        cfg_flow.add(thinking_group)
 
-        ttk.Label(cfg_grid, text="校对推理:", style="Card.TLabel").grid(row=0, column=2, sticky=tk.W, padx=4, pady=3)
-        ttk.Combobox(cfg_grid, textvariable=self.var_thinking, values=("auto", "disabled"),
-                     state="readonly", width=12).grid(row=0, column=3, sticky=tk.W, padx=4, pady=3)
+        diarize_group = ttk.Frame(cfg_flow, style="Card.TFrame")
+        BlockCheckbutton(
+            diarize_group,
+            text="启用说话人分析 (-Diarize)",
+            variable=self.var_diarize,
+            scale=self.ui_scale,
+        ).pack(side=tk.LEFT)
+        ttk.Label(diarize_group, text="人数:", style="Card.TLabel").pack(
+            side=tk.LEFT, padx=(self._s(9), self._s(4))
+        )
+        ttk.Entry(diarize_group, textvariable=self.var_num_speakers, width=5).pack(side=tk.LEFT)
+        cfg_flow.add(diarize_group)
 
-        ttk.Checkbutton(cfg_grid, text="启用说话人分析 (-Diarize)", variable=self.var_diarize,
-                        style="Card.TCheckbutton").grid(row=0, column=4, sticky=tk.W, padx=8, pady=3)
-        ttk.Label(cfg_grid, text="人数:", style="Card.TLabel").grid(row=0, column=5, sticky=tk.W, padx=2)
-        ttk.Entry(cfg_grid, textvariable=self.var_num_speakers, width=5).grid(row=0, column=6, sticky=tk.W, padx=2)
+        cast_group = ttk.Frame(cfg_flow, style="Card.TFrame")
+        ttk.Label(cast_group, text="出演名单:", style="Card.TLabel").pack(side=tk.LEFT)
+        ttk.Entry(cast_group, textvariable=self.var_speaker_cast, width=30).pack(
+            side=tk.LEFT, padx=(self._s(5), 0)
+        )
+        cfg_flow.add(cast_group)
 
-        ttk.Label(cfg_grid, text="出演名单:", style="Card.TLabel").grid(row=1, column=0, sticky=tk.W, padx=4, pady=3)
-        ttk.Entry(cfg_grid, textvariable=self.var_speaker_cast, width=30).grid(
-            row=1, column=1, columnspan=3, sticky=tk.EW, padx=4, pady=3)
-        ttk.Checkbutton(cfg_grid, text="禁用 Qwen 辅助", variable=self.var_no_qwen_assist,
-                        style="Card.TCheckbutton").grid(row=1, column=4, sticky=tk.W, padx=8, pady=3)
-        ttk.Checkbutton(cfg_grid, text="离线 Qwen 缓存", variable=self.var_offline_qwen,
-                        style="Card.TCheckbutton").grid(row=1, column=5, columnspan=2, sticky=tk.W, padx=4, pady=3)
+        cfg_flow.add(
+            BlockCheckbutton(
+                cfg_flow,
+                text="禁用 Qwen 辅助",
+                variable=self.var_no_qwen_assist,
+                scale=self.ui_scale,
+            )
+        )
+        cfg_flow.add(
+            BlockCheckbutton(
+                cfg_flow,
+                text="离线 Qwen 缓存",
+                variable=self.var_offline_qwen,
+                scale=self.ui_scale,
+            )
+        )
 
-        ttk.Label(cfg_grid, text="Ollama:", style="Muted.TLabel").grid(row=2, column=0, sticky=tk.W, padx=4, pady=3)
-        ttk.Label(cfg_grid, textvariable=self.var_ollama_host, style="Card.TLabel").grid(
-            row=2, column=1, columnspan=2, sticky=tk.W, padx=4)
-        ttk.Label(cfg_grid, text="批处理初译模型:", style="Muted.TLabel").grid(row=2, column=3, sticky=tk.W, padx=4)
-        ttk.Label(cfg_grid, textvariable=self.var_hy_model, style="Card.TLabel").grid(
-            row=2, column=4, columnspan=3, sticky=tk.W, padx=4)
-        cfg_grid.columnconfigure(2, weight=1)
+        ollama_group = ttk.Frame(cfg_flow, style="Card.TFrame")
+        ttk.Label(ollama_group, text="Ollama:", style="Muted.TLabel").pack(side=tk.LEFT)
+        ttk.Label(
+            ollama_group,
+            textvariable=self.var_ollama_host,
+            style="Card.TLabel",
+        ).pack(side=tk.LEFT, padx=(self._s(5), 0))
+        cfg_flow.add(ollama_group)
+
+        model_group = ttk.Frame(cfg_flow, style="Card.TFrame")
+        ttk.Label(model_group, text="批处理初译模型:", style="Muted.TLabel").pack(side=tk.LEFT)
+        ttk.Label(
+            model_group,
+            textvariable=self.var_hy_model,
+            style="CardTitle.TLabel",
+            foreground=PALETTE["accent"],
+        ).pack(side=tk.LEFT, padx=(self._s(5), 0))
+        cfg_flow.add(model_group)
 
         # 3. 控制栏与进度
         ctrl_card = self._make_card(parent, padding=(14, 8))
-        ctrl_card.master.pack(fill=tk.X, pady=(0, 10))
+        ctrl_card.master.pack(fill=tk.X, pady=(0, self._s(10)))
+        control_flow = FlowFrame(
+            ctrl_card,
+            style="Card.TFrame",
+            scale=self.ui_scale,
+            gap_x=10,
+            gap_y=8,
+        )
+        control_flow.pack(fill=tk.X)
 
-        self.btn_run = ttk.Button(ctrl_card, text="▶ 开始批处理 (run_all.ps1)", style="Primary.TButton",
-                                  command=self.start_pipeline)
-        self.btn_run.pack(side=tk.LEFT, padx=(0, 8))
+        self.btn_run = ttk.Button(
+            control_flow,
+            text="▶ 开始批处理 (run_all.ps1)",
+            style="Primary.TButton",
+            command=self.start_pipeline,
+        )
+        control_flow.add(self.btn_run)
 
-        self.btn_stop = ttk.Button(ctrl_card, text="■ 停止任务", style="Danger.TButton",
-                                   command=self.stop_pipeline, state=tk.DISABLED)
-        self.btn_stop.pack(side=tk.LEFT, padx=(0, 14))
+        self.btn_stop = ttk.Button(
+            control_flow,
+            text="■ 停止任务",
+            style="Danger.TButton",
+            command=self.stop_pipeline,
+            state=tk.DISABLED,
+        )
+        control_flow.add(self.btn_stop)
 
-        ttk.Label(ctrl_card, text="当前进度:", style="Muted.TLabel").pack(side=tk.LEFT, padx=(0, 4))
-        ttk.Label(ctrl_card, textvariable=self.var_stage, style="CardTitle.TLabel").pack(side=tk.LEFT, padx=(0, 10))
+        progress_group = ttk.Frame(control_flow, style="Card.TFrame")
+        ttk.Label(progress_group, text="当前进度:", style="Muted.TLabel").pack(
+            side=tk.LEFT, padx=(0, self._s(4))
+        )
+        ttk.Label(progress_group, textvariable=self.var_stage, style="CardTitle.TLabel").pack(
+            side=tk.LEFT, padx=(0, self._s(8))
+        )
+        self.progress = ttk.Progressbar(
+            progress_group,
+            mode="indeterminate",
+            length=self._s(180),
+            style="Modern.Horizontal.TProgressbar",
+        )
+        self.progress.pack(side=tk.LEFT)
+        control_flow.add(progress_group)
 
-        self.progress = ttk.Progressbar(ctrl_card, mode="indeterminate", length=180,
-                                        style="Modern.Horizontal.TProgressbar")
-        self.progress.pack(side=tk.LEFT, padx=(0, 12))
-
-        ttk.Button(ctrl_card, text="VS Code 打开双语字幕", style="Secondary.TButton",
-                   command=lambda: self.open_srt(".zh-ja.srt")).pack(side=tk.RIGHT, padx=(4, 0))
-        ttk.Button(ctrl_card, text="日文 SRT", style="Secondary.TButton",
-                   command=lambda: self.open_srt(".ja.srt")).pack(side=tk.RIGHT, padx=(4, 0))
-        ttk.Button(ctrl_card, text="中文 SRT", style="Secondary.TButton",
-                   command=lambda: self.open_srt(".zh.srt")).pack(side=tk.RIGHT, padx=(4, 0))
+        control_flow.add(
+            ttk.Button(
+                control_flow,
+                text="中文 SRT",
+                style="Secondary.TButton",
+                command=lambda: self.open_srt(".zh.srt"),
+            )
+        )
+        control_flow.add(
+            ttk.Button(
+                control_flow,
+                text="日文 SRT",
+                style="Secondary.TButton",
+                command=lambda: self.open_srt(".ja.srt"),
+            )
+        )
+        control_flow.add(
+            ttk.Button(
+                control_flow,
+                text="VS Code 打开双语字幕",
+                style="Secondary.TButton",
+                command=lambda: self.open_srt(".zh-ja.srt"),
+            )
+        )
 
         # 4. 日志输出
         log_card = self._make_card(parent, title="运行日志", padding=(12, 8))
         log_card.master.pack(fill=tk.BOTH, expand=True)
 
         self.log_text = scrolledtext.ScrolledText(
-            log_card, wrap=tk.WORD, font=("Consolas", 9),
-            bg=PALETTE["log_bg"], fg=PALETTE["log_fg"], relief="flat", state=tk.DISABLED,
+            log_card,
+            height=11,
+            wrap=tk.WORD,
+            font=(MONO_FONT_FAMILY, 9),
+            bg=PALETTE["log_bg"],
+            fg=PALETTE["log_fg"],
+            relief="flat",
+            padx=self._s(10),
+            pady=self._s(7),
+            highlightthickness=0,
+            state=tk.DISABLED,
         )
         self.log_text.pack(fill=tk.BOTH, expand=True)
 
     def _add_file_row(self, parent: ttk.Frame, row: int, label: str,
                       var: tk.StringVar, filetypes: list[tuple[str, str]]) -> None:
-        ttk.Label(parent, text=label, style="Card.TLabel", width=16).grid(row=row, column=0, sticky=tk.W, padx=4, pady=3)
-        ttk.Entry(parent, textvariable=var).grid(row=row, column=1, sticky=tk.EW, padx=4, pady=3)
-        ttk.Button(parent, text="浏览...", style="Secondary.TButton",
-                   command=lambda: self._pick_file(var, filetypes)).grid(row=row, column=2, sticky=tk.E, padx=4, pady=3)
+        ttk.Label(
+            parent,
+            text=label,
+            style="Card.TLabel",
+            width=16,
+        ).grid(
+            row=row,
+            column=0,
+            sticky=tk.W,
+            padx=self._s(4),
+            pady=self._s(3),
+        )
+        ttk.Entry(parent, textvariable=var).grid(
+            row=row,
+            column=1,
+            sticky=tk.EW,
+            padx=self._s(4),
+            pady=self._s(3),
+        )
+        ttk.Button(
+            parent,
+            text="浏览...",
+            style="Secondary.TButton",
+            command=lambda: self._pick_file(var, filetypes),
+        ).grid(
+            row=row,
+            column=2,
+            sticky=tk.E,
+            padx=self._s(4),
+            pady=self._s(3),
+        )
 
     def _pick_file(self, var: tk.StringVar, filetypes: list[tuple[str, str]]) -> None:
         chosen = filedialog.askopenfilename(initialdir=str(ROOT), filetypes=filetypes)
@@ -778,6 +1841,23 @@ class RadioConsoleApp(tk.Tk):
         self.live_log.insert(tk.END, text)
         self.live_log.see(tk.END)
         self.live_log.configure(state=tk.DISABLED)
+
+    @staticmethod
+    def _style_status_pill(label: tk.Label, state: object) -> None:
+        if state == "warn":
+            foreground = PALETTE["warning"]
+            background = PALETTE["warning_soft"]
+        elif bool(state):
+            foreground = PALETTE["success"]
+            background = PALETTE["success_soft"]
+        else:
+            foreground = PALETTE["danger"]
+            background = PALETTE["danger_soft"]
+        label.configure(
+            fg=foreground,
+            bg=background,
+            highlightbackground=foreground,
+        )
 
     def _update_gpu_status(self) -> None:
         self.var_live_gpu_status.set(
@@ -933,7 +2013,7 @@ class RadioConsoleApp(tk.Tk):
                 return
         main_py = self.var_main_py.get()
         if not Path(main_py).is_file() or not LIVE_SCRIPT.is_file():
-            messagebox.showerror("环境缺失", "找不到主 Python 环境或 live_translate.py。")
+            messagebox.showerror("环境缺失", "找不到主 Python 环境或 07_live_translate.py。")
             return
 
         cmd = [
@@ -1158,7 +2238,7 @@ class RadioConsoleApp(tk.Tk):
             os.startfile(str(target))  # type: ignore[attr-defined]
 
     def _handle_live_event(self, payload: dict) -> None:
-        """Apply JSON events from live_translate.py; cues are matched strictly by cue_id."""
+        """Apply JSON events from 07_live_translate.py; cues are matched strictly by cue_id."""
         etype = payload.get("type")
         if etype == "status":
             self.var_live_status.set(str(payload.get("stage", "运行中")))
@@ -1264,9 +2344,7 @@ class RadioConsoleApp(tk.Tk):
                         var.set(text)
                         lbl = self.status_labels.get(key)
                         if lbl is not None:
-                            color = (PALETTE["warning"] if state == "warn"
-                                     else PALETTE["success"] if state else PALETTE["danger"])
-                            lbl.configure(fg=color)
+                            self._style_status_pill(lbl, state)
                 elif kind == "devices" and isinstance(payload, list):
                     self.live_source_combo.configure(values=payload)
                     if payload and not self.var_live_source.get().strip():

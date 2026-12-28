@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 from tqdm import tqdm
 
-from common import Cue, fail, format_ts
+from common import Cue, fail, ffmpeg_cut, format_ts
 
 
 class QwenDependencyError(ImportError):
@@ -121,13 +121,8 @@ class Qwen3Runner:
         crop_start = max(0.0, start - padding)
         crop_end = end + padding
         clip_path = temp_dir / f"low-confidence-{number:04d}.wav"
-        command = [
-            ffmpeg, "-v", "error", "-y", "-ss", f"{crop_start:.3f}",
-            "-i", str(audio), "-t", f"{crop_end - crop_start:.3f}",
-            "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(clip_path),
-        ]
         try:
-            subprocess.run(command, check=True, capture_output=True, text=True)
+            ffmpeg_cut(audio, crop_start, crop_end - crop_start, clip_path)
         except subprocess.CalledProcessError as exc:
             raise RuntimeError(f"FFmpeg 音频截取失败: {exc.stderr.strip()}") from exc
         result = self._transcribe(clip_path)
@@ -231,14 +226,8 @@ def transcribe_full(args, audio, merge_sentence_cues):
                         and not args.max_duration):
                     chunk_path = audio
                 else:
-                    command = [
-                        ffmpeg, "-v", "error", "-y", "-ss", f"{chunk_start:.3f}",
-                        "-i", str(audio), "-t", f"{chunk_length:.3f}",
-                        "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le",
-                        str(chunk_path),
-                    ]
                     try:
-                        subprocess.run(command, check=True, capture_output=True, text=True)
+                        ffmpeg_cut(audio, chunk_start, chunk_length, chunk_path)
                     except subprocess.CalledProcessError as exc:
                         fail(f"切分 Qwen 音频失败: {exc.stderr.strip()}")
                 try:

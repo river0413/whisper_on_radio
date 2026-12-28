@@ -3,10 +3,11 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 import subprocess
 import sys
 from pathlib import Path
+
+from common import ffmpeg_cut
 
 
 def resolve_separation_python(explicit=None):
@@ -24,22 +25,6 @@ def resolve_separation_python(explicit=None):
     return None
 
 
-def ffmpeg_cut(audio: Path, start: float, duration: float, output: Path) -> Path:
-    ffmpeg = shutil.which("ffmpeg")
-    if not ffmpeg:
-        raise RuntimeError("未找到 ffmpeg，请先安装并加入 PATH")
-    output.parent.mkdir(parents=True, exist_ok=True)
-    command = [
-        ffmpeg, "-v", "error", "-y",
-        "-ss", f"{start:.3f}", "-i", str(audio),
-        "-t", f"{duration:.3f}",
-        "-ac", "1", "-ar", "16000",
-        "-c:a", "pcm_s16le", str(output),
-    ]
-    subprocess.run(command, check=True, capture_output=True, text=True)
-    return output
-
-
 def separate_window(
     audio_slice: Path,
     output_dir: Path,
@@ -52,7 +37,7 @@ def separate_window(
         raise RuntimeError(
             "未找到 BS-RoFormer 环境；请设置 VOCAL_SEPARATION_PYTHON "
         )
-    script = Path(__file__).with_name("separate_vocals.py")
+    script = Path(__file__).with_name("01c_separate_vocals.py")
     output_dir.mkdir(parents=True, exist_ok=True)
     command = [
         str(python), str(script), str(audio_slice),

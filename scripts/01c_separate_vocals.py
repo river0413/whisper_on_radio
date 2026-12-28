@@ -6,10 +6,10 @@
   阶段 B: noisereduce → 二次降噪，去除背景噪声
 
 用法:
-  python separate_vocals.py input.mp3
-  python separate_vocals.py input.mp3 --mode ensemble --noise-reduce
-  python separate_vocals.py input.mp3 --denoise-strength 0.6 --no-gpu
-  python separate_vocals.py input.mp3 --noise-reduce --dereverb
+  python 01c_separate_vocals.py input.mp3
+  python 01c_separate_vocals.py input.mp3 --mode ensemble --noise-reduce
+  python 01c_separate_vocals.py input.mp3 --denoise-strength 0.6 --no-gpu
+  python 01c_separate_vocals.py input.mp3 --noise-reduce --dereverb
 """
 
 import argparse

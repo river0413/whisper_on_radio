@@ -1,20 +1,14 @@
 """Estimate prompt and subtitle-response tokens without calling an API."""
 import argparse
 import importlib.util
-import json
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from common import estimate_tokens, fail, parse_srt  # noqa: E402
+from common import (estimate_tokens, fail, load_terms_file, numbered_subset,
+                    read_srt_file)  # noqa: E402
 
 _SCRIPTS = Path(__file__).resolve().parent
-_TRANSLATION_SYSTEM_PROMPT = (
-    "你是日语广播字幕翻译员。将提供的日文字幕翻译成自然、准确、适合字幕阅读的简体中文，"
-    "并在所提供条目范围内统一人物称谓、专有名词和语气。"
-    "严格按用户消息指定的编号逐条输出，不合并、不遗漏、不改动编号；"
-    "每行编号和译文之间用一个真正的制表符分隔，例如：1\t你好，不要附加解释。"
-)
 
 
 def _load_proofread_module():
@@ -32,21 +26,14 @@ def _load_proofread_module():
 _PROOFREAD = _load_proofread_module()
 
 
-def _numbered_subset(items, numbers):
-    return "\n".join(
-        f"{number}\t{items[number - 1].replace(chr(10), ' ')}"
-        for number in numbers
-    )
-
-
 def _translation_prompt(items, numbers, custom_prompt):
     user_prompt = (
         ("\n用户自定义要求：\n" + custom_prompt.strip()
          if custom_prompt.strip() else "")
         + f"\n只翻译以下带编号的日文字幕，编号为：{', '.join(map(str, numbers))}。\n"
-        "待翻译字幕：\n" + _numbered_subset(items, numbers)
+        "待翻译字幕：\n" + numbered_subset(items, numbers)
     )
-    return _TRANSLATION_SYSTEM_PROMPT, user_prompt
+    return _PROOFREAD._TRANSLATION_SYSTEM_PROMPT, user_prompt
 
 
 def _proofread_prompt(japanese, chinese, cues, romanized, numbers,
@@ -114,19 +101,6 @@ def estimate_job(cues, drafts=None, batch_size=200, custom_prompt="",
     }
 
 
-def _read_srt(path, description):
-    file_path = Path(path)
-    if not file_path.is_file():
-        fail(f"找不到{description}: {file_path}")
-    try:
-        cues = parse_srt(file_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError) as error:
-        fail(f"{description}读取失败: {error}")
-    if not cues:
-        fail(f"{description} 中没有字幕")
-    return cues
-
-
 def main(argv=None):
     parser = argparse.ArgumentParser(
         description="独立估算字幕翻译/校对的输入与输出 token（不调用 API）")
@@ -141,10 +115,10 @@ def main(argv=None):
     if args.proofread_lines < 1:
         fail("--proofread-lines 必须大于 0")
 
-    cues = _read_srt(args.srt, "日文 SRT")
+    cues = read_srt_file(args.srt, "日文 SRT")
     drafts = None
     if args.zh_srt:
-        drafts = _read_srt(args.zh_srt, "中文初译 SRT")
+        drafts = [c.text for c in read_srt_file(args.zh_srt, "中文初译 SRT")]
         if len(drafts) != len(cues):
             fail(f"中文初译条数 ({len(drafts)}) 与日文字幕条数 ({len(cues)}) 不一致")
 
@@ -161,18 +135,7 @@ def main(argv=None):
 
     custom_prompt = read_text_file(args.prompt_file, "提示词文件").strip()
     reference = read_text_file(args.reference_file, "背景参考文件")
-    terms = {}
-    terms_text = read_text_file(args.terms_file, "术语表文件")
-    if terms_text:
-        try:
-            terms = json.loads(terms_text)
-        except json.JSONDecodeError as error:
-            fail(f"术语表读取失败: {error}")
-        if not isinstance(terms, dict) or any(
-                not isinstance(source, str) or not source.strip()
-                or not isinstance(target, str) or not target.strip()
-                for source, target in terms.items()):
-            fail("术语表必须是“原文字符串: 译文字符串”的 JSON 对象")
+    terms = load_terms_file(args.terms_file) if args.terms_file else {}
 
     try:
         estimate = estimate_job(
