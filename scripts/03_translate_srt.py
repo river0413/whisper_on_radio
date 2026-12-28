@@ -15,13 +15,9 @@ import requests
 from tqdm import tqdm
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from common import (Cue, complete_numbered, complete_numbers, env, fail, load_env,
-                    estimate_tokens, numbered, parse_numbered, parse_srt,
+from common import (Cue, complete_numbers, env, fail, load_env, load_terms_file,
+                    estimate_tokens, numbered_subset, parse_srt,
                     write_srt)  # noqa: E402
-
-_numbered = numbered
-_parse_numbered = parse_numbered
-_complete_numbered = complete_numbered
 
 _DEFAULT_NUM_CTX = 1800
 _DEFAULT_MAX_INPUT_TOKENS = 900
@@ -39,20 +35,8 @@ _TRANSLATION_SYSTEM_PROMPT = (
 )
 
 
-def _context_groups(items, size=3):
-    for start in range(0, len(items), size):
-        yield items[start:start + size]
-
-
-def _numbered_subset(items, numbers, start_number=1):
-    return "\n".join(
-        f"{i}\t{items[i - start_number].replace(chr(10), ' ')}"
-        for i in numbers
-    )
-
-
 def _translation_user_prompt(items, numbers, start_number, terms):
-    source = _numbered_subset(items, numbers, start_number)
+    source = numbered_subset(items, numbers, start_number)
     term_note = (
         "\n以下为固定术语译法，请优先遵循：\n"
         + json.dumps(terms, ensure_ascii=False, separators=(",", ":"))
@@ -69,7 +53,7 @@ def _translation_request_estimate(items, numbers, start_number, terms,
                                   system_prompt):
     user_prompt = _translation_user_prompt(items, numbers, start_number, terms)
     input_tokens = estimate_tokens(system_prompt) + estimate_tokens(user_prompt)
-    output_tokens = estimate_tokens(_numbered_subset(items, numbers, start_number))
+    output_tokens = estimate_tokens(numbered_subset(items, numbers, start_number))
     context_tokens = input_tokens + output_tokens + _OUTPUT_CONTEXT_RESERVE
     return user_prompt, input_tokens, context_tokens
 
@@ -309,20 +293,7 @@ def main(argv=None):
     if not cues:
         fail("SRT 中没有字幕")
 
-    terms = {}
-    if args.terms_file:
-        terms_path = Path(args.terms_file)
-        if not terms_path.is_file():
-            fail(f"找不到术语表文件: {terms_path}")
-        try:
-            terms = json.loads(terms_path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeError, json.JSONDecodeError) as e:
-            fail(f"术语表读取失败: {e}")
-        if not isinstance(terms, dict) or any(
-                not isinstance(source, str) or not source.strip()
-                or not isinstance(target, str) or not target.strip()
-                for source, target in terms.items()):
-            fail("术语表必须是“原文字符串: 译文字符串”的 JSON 对象")
+    terms = load_terms_file(args.terms_file) if args.terms_file else {}
 
     reference_text = ""
     if args.reference_file:

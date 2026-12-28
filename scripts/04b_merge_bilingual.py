@@ -13,7 +13,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from common import fail, merge_bilingual, parse_srt, write_srt  # noqa: E402
+from common import fail, merge_bilingual, read_srt_file, write_srt  # noqa: E402
 
 
 def _load_helpers():
@@ -34,15 +34,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
 
     src = Path(args.srt)
-    zh_path = Path(args.zh_srt)
-    if not src.is_file():
-        fail(f"找不到日文 SRT: {src}")
-    if not zh_path.is_file():
-        fail(f"找不到中文初译 SRT: {zh_path}")
-    ja_cues = parse_srt(src.read_text(encoding="utf-8-sig"))
-    zh_cues = parse_srt(zh_path.read_text(encoding="utf-8-sig"))
-    if not ja_cues:
-        fail("日文 SRT 中没有字幕")
+    ja_cues = read_srt_file(src, "日文 SRT")
+    zh_cues = read_srt_file(args.zh_srt, "中文初译 SRT")
     if len(ja_cues) != len(zh_cues):
         fail(f"日文字幕条数 ({len(ja_cues)}) 与中文初译条数 ({len(zh_cues)}) 不一致")
 

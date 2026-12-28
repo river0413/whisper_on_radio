@@ -1,12 +1,11 @@
 """Low-confidence Whisper segment re-decoding and candidate selection."""
 from __future__ import annotations
 
-import math
-import shutil
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
+from common import ffmpeg_cut
 from transcribe_fsm import RepairGate, repair_skip_reason
 
 
@@ -42,14 +41,6 @@ class Attempt:
     @property
     def compression_ratio(self):
         return self.compression
-
-
-@dataclass(frozen=True)
-class NormalizedAttempt:
-    text: str
-    score: float | None
-    no_speech: float
-    compression: float
 
 
 @dataclass
@@ -96,15 +87,14 @@ def reject_reason(attempt, policy=RepairPolicy(), original_text=None):
     return None
 
 
-def normalize_attempt(attempt, original_text):
+def normalize_attempt_text(attempt, original_text):
     text = (attempt.text or "").strip()
     original_tail = (original_text or "").rstrip()[-1:]
     original_punctuation = original_tail if original_tail in ("。", "！", "？") else ""
     candidate_punctuation = text[-1:] if text else ""
     if not original_punctuation and candidate_punctuation in ("。", "！", "？"):
         text = text[:-1]
-    return NormalizedAttempt(text, attempt.score, attempt.no_speech,
-                             attempt.compression)
+    return text
 
 
 def select_attempt(original_score, attempts, policy=RepairPolicy()):
@@ -127,17 +117,7 @@ def select_attempt(original_score, attempts, policy=RepairPolicy()):
 
 
 def crop_segment(audio, start, end, path):
-    ffmpeg = shutil.which("ffmpeg")
-    if not ffmpeg:
-        raise RuntimeError("未找到 ffmpeg")
-    command = [
-        ffmpeg, "-v", "error", "-y",
-        "-ss", f"{start:.3f}", "-i", str(audio),
-        "-t", f"{max(0.0, end - start):.3f}",
-        "-ac", "1", "-ar", "16000",
-        "-c:a", "pcm_s16le", str(path),
-    ]
-    subprocess.run(command, check=True, capture_output=True, text=True)
+    ffmpeg_cut(audio, start, max(0.0, end - start), path)
 
 
 def aggregate(name, segments, duration):
@@ -147,7 +127,6 @@ def aggregate(name, segments, duration):
     )
     weighted = 0.0
     total = 0.0
-    scores = []
     no_speech = []
     compression = []
     for segment in segments:
@@ -158,7 +137,6 @@ def aggregate(name, segments, duration):
         if score is not None:
             weighted += float(score) * seg_duration
             total += seg_duration
-        scores.append(getattr(segment, "avg_logprob", None))
         no_speech.append(getattr(segment, "no_speech_prob", 0.0))
         compression.append(getattr(segment, "compression_ratio", 1.0))
     avg_score = weighted / total if total else None
@@ -234,8 +212,8 @@ def repair_segments(model, audio, segments, policy=RepairPolicy(),
                 ))
                 candidate = aggregate(
                     f"beam{beam}", attempt_segments, duration)
-                candidate_text = normalize_attempt(
-                    candidate, getattr(segment, "text", "")).text
+                candidate_text = normalize_attempt_text(
+                    candidate, getattr(segment, "text", ""))
                 candidate = Attempt(
                     candidate.name, candidate_text, candidate.score,
                     candidate.no_speech, candidate.compression,

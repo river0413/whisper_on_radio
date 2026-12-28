@@ -11,17 +11,12 @@ from tqdm import tqdm
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import transcribe_fsm  # noqa: E402
 import transcribe_separation  # noqa: E402
-from common import Cue, ROOT, env, fail, format_ts, load_env, write_srt  # noqa: E402
+from common import (Cue, ROOT, env, fail, format_ts, load_env,
+                    timestamp_seconds, write_srt)  # noqa: E402
 
 MAX_CUE_DURATION = 5.0
 DEFAULT_QWEN_ASSIST_THRESHOLD = math.log(0.85)
 SHORT_CUE_MAX_GAP = 0.3
-
-
-def _timestamp_seconds(value):
-    hours, minutes, rest = value.split(":")
-    seconds, millis = rest.split(",")
-    return int(hours) * 3600 + int(minutes) * 60 + int(seconds) + int(millis) / 1000
 
 
 def _ends_sentence(text):
@@ -30,8 +25,8 @@ def _ends_sentence(text):
 
 def _split_long_cue(cue, max_duration):
     """Split long Whisper segments proportionally when no word timings are available."""
-    start = _timestamp_seconds(cue.start)
-    end = _timestamp_seconds(cue.end)
+    start = timestamp_seconds(cue.start)
+    end = timestamp_seconds(cue.end)
     duration = end - start
     text = cue.text.strip()
     part_count = max(1, math.ceil(duration / max_duration))
@@ -108,8 +103,8 @@ def _merge_sentence_cues(cues, max_gap=1.0, max_duration=MAX_CUE_DURATION,
     )
     for cue, is_short_cue in split_cues:
         if current_text:
-            gap = _timestamp_seconds(cue.start) - _timestamp_seconds(current_end)
-            duration = _timestamp_seconds(cue.end) - _timestamp_seconds(current_start)
+            gap = timestamp_seconds(cue.start) - timestamp_seconds(current_end)
+            duration = timestamp_seconds(cue.end) - timestamp_seconds(current_start)
             allowed_gap = max_gap
             if current_has_short_cue or is_short_cue:
                 allowed_gap = min(max_gap, SHORT_CUE_MAX_GAP)

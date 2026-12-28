@@ -1,6 +1,9 @@
-"""Shared helpers: .env loading, SRT parsing/writing."""
+"""Shared helpers: .env loading, SRT parsing/writing, and common utilities."""
+import json
 import os
 import re
+import shutil
+import subprocess
 import sys
 from dataclasses import dataclass
 from math import ceil, isfinite
@@ -72,6 +75,12 @@ def format_ts(seconds):
     return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
 
 
+def timestamp_seconds(value):
+    hours, minutes, rest = value.split(":")
+    seconds, millis = rest.replace(".", ",").split(",")
+    return int(hours) * 3600 + int(minutes) * 60 + int(seconds) + int(millis) / 1000
+
+
 _TS = re.compile(r"(\d{2}:\d{2}:\d{2}[,.]\d{3})\s*-->\s*(\d{2}:\d{2}:\d{2}[,.]\d{3})")
 _AVG_LOGPROB_SUFFIX = re.compile(
     r"[ \t]*<(-?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)->[ \t]*$"
@@ -128,6 +137,59 @@ def merge_bilingual(cues, translations):
 
 def numbered(items):
     return "\n".join(f"{i}\t{t.replace(chr(10), ' ')}" for i, t in enumerate(items, 1))
+
+
+def numbered_subset(items, numbers, start_number=1):
+    return "\n".join(
+        f"{i}\t{items[i - start_number].replace(chr(10), ' ')}"
+        for i in numbers
+    )
+
+
+def load_terms_file(path):
+    terms_path = Path(path)
+    if not terms_path.is_file():
+        fail(f"找不到术语表文件: {terms_path}")
+    try:
+        terms = json.loads(terms_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        fail(f"术语表读取失败: {exc}")
+    if not isinstance(terms, dict) or any(
+            not isinstance(source, str) or not source.strip()
+            or not isinstance(target, str) or not target.strip()
+            for source, target in terms.items()):
+        fail("术语表必须是“原文字符串: 译文字符串”的 JSON 对象")
+    return terms
+
+
+def read_srt_file(path, description="SRT"):
+    file_path = Path(path)
+    if not file_path.is_file():
+        fail(f"找不到{description}: {file_path}")
+    try:
+        cues = parse_srt(file_path.read_text(encoding="utf-8-sig"))
+    except (OSError, UnicodeError) as exc:
+        fail(f"{description}读取失败: {exc}")
+    if not cues:
+        fail(f"{description} 中没有字幕")
+    return cues
+
+
+def ffmpeg_cut(audio, start, duration, output):
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise RuntimeError("未找到 ffmpeg，请先安装并加入 PATH")
+    out_path = Path(output)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    command = [
+        ffmpeg, "-v", "error", "-y",
+        "-ss", f"{start:.3f}", "-i", str(audio),
+        "-t", f"{max(0.0, duration):.3f}",
+        "-ac", "1", "-ar", "16000",
+        "-c:a", "pcm_s16le", str(out_path),
+    ]
+    subprocess.run(command, check=True, capture_output=True, text=True)
+    return out_path
 
 
 _NUMBERED_LINE = re.compile(r"^\s*(\d+)\s*(?:[\t.、:：)）\]|-]+)?\s*(.*\S)\s*$")
