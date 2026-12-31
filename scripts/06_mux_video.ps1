@@ -156,8 +156,8 @@ if (-not $NoSubtitle) {
         $subPath = Resolve-InputFile $Subtitle '字幕文件'
     }
     else {
-        $subPath = Find-FirstFile -Dirs @($audioDir, (Join-Path $root 'work')) -Names @(
-            "$baseName.zh-ja.srt", "$baseName.zh.srt", "$baseName.ja.srt"
+        $subPath = Find-FirstFile -Dirs @($audioDir, (Join-Path $root 'work\subtitles'), (Join-Path $root 'work')) -Names @(
+            "$baseName.zh-ja.srt", "$baseName.zh-ja-romaji.srt", "$baseName.zh.srt", "$baseName.ja.srt"
         )
         if (-not $subPath) {
             Write-Warning "未找到 $baseName 的字幕（.zh-ja.srt / .zh.srt / .ja.srt），将输出无字幕视频。"

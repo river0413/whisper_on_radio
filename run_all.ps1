@@ -96,77 +96,89 @@ if ($SpeakerCast -and -not $Diarize) {
 }
 $wav = & $MainPython "$root\scripts\01_get_audio.py" $Audio
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
+$tempDir = [System.IO.Path]::GetFullPath((Join-Path $root "work\temp"))
 $speakersJson = $null
-if ($Diarize) {
-    # 说话人分析（Silero VAD + ECAPA-TDNN）在 Qwen 环境（PyTorch）中运行，输出 <wav>.speakers.json
-    $diarizeArgs = @("$root\scripts\01b_diarize_speakers.py", $wav, "--num-speakers", "$NumSpeakers",
-        "--merge-threshold", "$DiarizeMergeThreshold")
-    if ($SaveGallery) { $diarizeArgs += "--save-gallery" }
-    & $QwenPython @diarizeArgs
-    if ($LASTEXITCODE) { exit $LASTEXITCODE }
-    $speakersJson = [System.IO.Path]::ChangeExtension($wav, ".speakers.json")
-    if (-not (Test-Path -LiteralPath $speakersJson)) {
-        throw "说话人分析完成但未找到输出文件: $speakersJson"
-    }
-}
-$resolvedAsrBackend = $AsrBackend
-if (-not $resolvedAsrBackend) { $resolvedAsrBackend = $env:ASR_BACKEND }
-if (-not $resolvedAsrBackend) { $resolvedAsrBackend = Get-DotEnvValue 'ASR_BACKEND' }
-if (-not $resolvedAsrBackend) { $resolvedAsrBackend = 'whisper' }
-$transcriptionArgs = @($wav, "--backend", $resolvedAsrBackend)
-if ($NoQwenAssist) { $transcriptionArgs += "--no-qwen-assist" }
-# Whisper 在主环境运行，Qwen3 后端在独立环境运行；两者不互相导入对方的依赖
-$transcribePython = $MainPython
-if ($resolvedAsrBackend -eq 'qwen3') {
-    if (-not (Test-Path -LiteralPath $QwenPython -PathType Leaf)) {
-        throw "找不到 Qwen 环境 Python: $QwenPython。请先运行 .\setup_environments.ps1，或在 .env 中设置 QWEN_PYTHON，或使用 -QwenPython 指定路径。"
-    }
-    $transcribePython = $QwenPython
-}
-$previousOffline = $env:HF_HUB_OFFLINE
 try {
-    if ($OfflineQwen) { $env:HF_HUB_OFFLINE = '1' }
-    $ja = & $transcribePython "$root\scripts\02_transcribe_srt.py" @transcriptionArgs
-    $transcribeExitCode = $LASTEXITCODE
+    if ($Diarize) {
+        # 说话人分析（Silero VAD + ECAPA-TDNN）在 Qwen 环境（PyTorch）中运行，结果 JSON 存入 work\diarization\json
+        $stem = [System.IO.Path]::GetFileNameWithoutExtension($wav)
+        $speakersJson = Join-Path $root "work\diarization\json\$stem.speakers.json"
+        $diarizeArgs = @("$root\scripts\01b_diarize_speakers.py", $wav, "-o", $speakersJson,
+            "--num-speakers", "$NumSpeakers", "--merge-threshold", "$DiarizeMergeThreshold")
+        if ($SaveGallery) { $diarizeArgs += "--save-gallery" }
+        & $QwenPython @diarizeArgs
+        if ($LASTEXITCODE) { exit $LASTEXITCODE }
+        if (-not (Test-Path -LiteralPath $speakersJson)) {
+            throw "说话人分析完成但未找到输出文件: $speakersJson"
+        }
+    }
+    $resolvedAsrBackend = $AsrBackend
+    if (-not $resolvedAsrBackend) { $resolvedAsrBackend = $env:ASR_BACKEND }
+    if (-not $resolvedAsrBackend) { $resolvedAsrBackend = Get-DotEnvValue 'ASR_BACKEND' }
+    if (-not $resolvedAsrBackend) { $resolvedAsrBackend = 'whisper' }
+    $transcriptionArgs = @($wav, "--backend", $resolvedAsrBackend)
+    if ($NoQwenAssist) { $transcriptionArgs += "--no-qwen-assist" }
+    # Whisper 在主环境运行，Qwen3 后端在独立环境运行；两者不互相导入对方的依赖
+    $transcribePython = $MainPython
+    if ($resolvedAsrBackend -eq 'qwen3') {
+        if (-not (Test-Path -LiteralPath $QwenPython -PathType Leaf)) {
+            throw "找不到 Qwen 环境 Python: $QwenPython。请先运行 .\setup_environments.ps1，或在 .env 中设置 QWEN_PYTHON，或使用 -QwenPython 指定路径。"
+        }
+        $transcribePython = $QwenPython
+    }
+    $previousOffline = $env:HF_HUB_OFFLINE
+    try {
+        if ($OfflineQwen) { $env:HF_HUB_OFFLINE = '1' }
+        $ja = & $transcribePython "$root\scripts\02_transcribe_srt.py" @transcriptionArgs
+        $transcribeExitCode = $LASTEXITCODE
+    } finally {
+        if ($null -eq $previousOffline) {
+            Remove-Item Env:\HF_HUB_OFFLINE -ErrorAction SilentlyContinue
+        } else {
+            $env:HF_HUB_OFFLINE = $previousOffline
+        }
+    }
+    if ($transcribeExitCode) { exit $transcribeExitCode }
+    # 临时 WAV 仅用于说话人分析与转录，用完立即删除
+    if ($wav -and (Test-Path -LiteralPath $wav) -and ([System.IO.Path]::GetFullPath($wav)).StartsWith($tempDir, [System.StringComparison]::OrdinalIgnoreCase)) {
+        Remove-Item -LiteralPath $wav -Force -ErrorAction SilentlyContinue
+    }
+    $translationArgs = @($ja)
+    if ($TermsFile) {
+        $translationArgs += @("--terms-file", $TermsFile)
+    }
+    if ($ReferenceFile) {
+        $translationArgs += @("--reference-file", $ReferenceFile)
+    }
+    $zh = & $MainPython "$root\scripts\03_translate_srt.py" @translationArgs
+    if ($LASTEXITCODE) { exit $LASTEXITCODE }
+    $proofreadArgs = @($ja, "--zh-srt", $zh, "--proofread-thinking", $ProofreadThinking, "--cleanup-temp")
+    if ($ReferenceFile) {
+        $proofreadArgs += @("--reference-file", $ReferenceFile)
+    }
+    if ($PromptFile) {
+        $proofreadArgs += @("--proofread-prompt-file", $PromptFile)
+    }
+    if ($TermsFile) {
+        $proofreadArgs += @("--terms-file", $TermsFile)
+    }
+    if ($LyricsReferenceFile) {
+        $proofreadArgs += @("--lyrics-reference", $LyricsReferenceFile)
+    }
+    if ($speakersJson) {
+        $proofreadArgs += @("--speakers-json", $speakersJson)
+        if ($SpeakerCast) { $proofreadArgs += @("--speaker-cast", $SpeakerCast) }
+        if ($NoSpeakerLabels) { $proofreadArgs += "--no-speaker-labels" }
+    }
+    if ($SkipProofread) {
+        # 跳过 DeepSeek 校对：日文转录 + 中文初译直接合成双语字幕并删除中间 SRT
+        & $MainPython "$root\scripts\04b_merge_bilingual.py" $ja --zh-srt $zh --cleanup-temp
+        exit $LASTEXITCODE
+    }
+    & $MainPython "$root\scripts\04_proofread_srt.py" @proofreadArgs
+    exit $LASTEXITCODE
 } finally {
-    if ($null -eq $previousOffline) {
-        Remove-Item Env:\HF_HUB_OFFLINE -ErrorAction SilentlyContinue
-    } else {
-        $env:HF_HUB_OFFLINE = $previousOffline
+    if ($wav -and (Test-Path -LiteralPath $wav) -and ([System.IO.Path]::GetFullPath($wav)).StartsWith($tempDir, [System.StringComparison]::OrdinalIgnoreCase)) {
+        Remove-Item -LiteralPath $wav -Force -ErrorAction SilentlyContinue
     }
 }
-if ($transcribeExitCode) { exit $transcribeExitCode }
-$translationArgs = @($ja)
-if ($TermsFile) {
-    $translationArgs += @("--terms-file", $TermsFile)
-}
-if ($ReferenceFile) {
-    $translationArgs += @("--reference-file", $ReferenceFile)
-}
-$zh = & $MainPython "$root\scripts\03_translate_srt.py" @translationArgs
-if ($LASTEXITCODE) { exit $LASTEXITCODE }
-$proofreadArgs = @($ja, "--zh-srt", $zh, "--proofread-thinking", $ProofreadThinking)
-if ($ReferenceFile) {
-    $proofreadArgs += @("--reference-file", $ReferenceFile)
-}
-if ($PromptFile) {
-    $proofreadArgs += @("--proofread-prompt-file", $PromptFile)
-}
-if ($TermsFile) {
-    $proofreadArgs += @("--terms-file", $TermsFile)
-}
-if ($LyricsReferenceFile) {
-    $proofreadArgs += @("--lyrics-reference", $LyricsReferenceFile)
-}
-if ($speakersJson) {
-    $proofreadArgs += @("--speakers-json", $speakersJson)
-    if ($SpeakerCast) { $proofreadArgs += @("--speaker-cast", $SpeakerCast) }
-    if ($NoSpeakerLabels) { $proofreadArgs += "--no-speaker-labels" }
-}
-if ($SkipProofread) {
-    # 跳过 DeepSeek 校对：日文转录 + 中文初译直接合成双语字幕
-    & $MainPython "$root\scripts\04b_merge_bilingual.py" $ja --zh-srt $zh
-    exit $LASTEXITCODE
-}
-& $MainPython "$root\scripts\04_proofread_srt.py" @proofreadArgs
-exit $LASTEXITCODE

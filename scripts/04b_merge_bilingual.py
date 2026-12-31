@@ -13,7 +13,8 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from common import fail, merge_bilingual, read_srt_file, write_srt  # noqa: E402
+from common import (WORK_DIR, WORK_SUBTITLES_DIR, WORK_TEMP_DIR, fail,  # noqa: E402
+                    is_within, merge_bilingual, read_srt_file, write_srt)
 
 
 def _load_helpers():
@@ -31,11 +32,16 @@ def main(argv=None):
     parser.add_argument("--zh-srt", required=True, help="中文初译 SRT")
     parser.add_argument("-o", "--output", help="输出 SRT，默认 <名称>.zh-ja.srt")
     parser.add_argument("--no-merge-short", action="store_true", help="不合并相邻短句")
+    parser.add_argument("--cleanup-temp", action="store_true",
+                        help="输出成功后删除中间日语 .ja.srt 和中文初译 .zh.srt")
+    parser.add_argument("--keep-temp", action="store_true",
+                        help="保留 work/temp 下的中间日语和中文初译 SRT")
     args = parser.parse_args(argv)
 
     src = Path(args.srt)
     ja_cues = read_srt_file(src, "日文 SRT")
-    zh_cues = read_srt_file(args.zh_srt, "中文初译 SRT")
+    zh_src = Path(args.zh_srt)
+    zh_cues = read_srt_file(zh_src, "中文初译 SRT")
     if len(ja_cues) != len(zh_cues):
         fail(f"日文字幕条数 ({len(ja_cues)}) 与中文初译条数 ({len(zh_cues)}) 不一致")
 
@@ -48,8 +54,20 @@ def main(argv=None):
     output_cues = helpers._wrap_long_subtitle_lines(bilingual)
 
     stem = src.name[:-len(".ja.srt")] if src.name.endswith(".ja.srt") else src.stem
-    out = Path(args.output) if args.output else src.with_name(stem + ".zh-ja.srt")
+    if args.output:
+        out = Path(args.output)
+    elif is_within(src, WORK_DIR):
+        out = WORK_SUBTITLES_DIR / f"{stem}.zh-ja.srt"
+    else:
+        out = src.with_name(stem + ".zh-ja.srt")
+    out.parent.mkdir(parents=True, exist_ok=True)
     write_srt(output_cues, out, include_confidence=False)
+    if not args.keep_temp:
+        if args.cleanup_temp or is_within(src, WORK_TEMP_DIR):
+            src.unlink(missing_ok=True)
+        if zh_src != out and (args.cleanup_temp or is_within(zh_src, WORK_TEMP_DIR)):
+            zh_src.unlink(missing_ok=True)
+            zh_src.with_name(zh_src.name + ".translation-checkpoint.json").unlink(missing_ok=True)
     print(out)
 
 

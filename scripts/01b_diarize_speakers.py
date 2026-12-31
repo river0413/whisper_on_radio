@@ -27,11 +27,14 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from common import ROOT, env, fail, load_env  # noqa: E402
+from common import (ROOT, WORK_DIR, WORK_DIARIZATION_BIN_DIR,
+                    WORK_DIARIZATION_JSON_DIR, env, fail, is_within,
+                    load_env)  # noqa: E402
 
 SAMPLE_RATE = 16000
 DEFAULT_MODEL_DIR = ROOT / "models" / "speechbrain"
-DEFAULT_GALLERY_PATH = ROOT / "work" / "voiceprints.json"
+DEFAULT_GALLERY_PATH = WORK_DIARIZATION_JSON_DIR / "voiceprints.json"
+DEFAULT_BIN_DIR = WORK_DIARIZATION_BIN_DIR
 
 
 def _l2_normalize(vec: np.ndarray) -> np.ndarray:
@@ -433,6 +436,8 @@ def diarize_audio(
     merge_threshold: float = 0.80,
     min_cluster_sec: float = 30.0,
     device: str = "auto",
+    bin_dir: Path | None = None,
+    save_binary_cache: bool = False,
 ) -> dict:
     """V4: sub-window complete-linkage clustering + majority vote per VAD segment + voiceprint naming.
 
@@ -465,6 +470,14 @@ def diarize_audio(
 
     X = _embed_variable_length(encoder, wins_audio)
     win_durs = np.array([we - ws for _, ws, we in wins_meta], dtype=np.float64)
+    if save_binary_cache and bin_dir is not None:
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        np.save(bin_dir / f"{audio_path.stem}.embeddings.npy", X)
+        np.save(bin_dir / f"{audio_path.stem}.durations.npy", win_durs)
+        np.save(
+            bin_dir / f"{audio_path.stem}.windows.npy",
+            np.asarray(wins_meta, dtype=np.float64),
+        )
     k = max(1, min(int(num_speakers), len(X)))
     labels, cents = _cluster_windows(X, k, merge_threshold, min_cluster_sec, win_durs)
     n_clusters = len(cents)
@@ -547,7 +560,7 @@ def main():
     load_env()
     parser = argparse.ArgumentParser(description="Silero VAD + ECAPA-TDNN 说话人分析与声纹库管理")
     parser.add_argument("audio", nargs="?", help="16 kHz 单声道 WAV 音频路径")
-    parser.add_argument("-o", "--output", help="输出 *.speakers.json 路径（默认与音频同目录）")
+    parser.add_argument("-o", "--output", help="输出 *.speakers.json 路径（work 内音频默认输出到 work/diarization/json）")
     parser.add_argument(
         "--model-dir",
         default=env("ECAPA_MODEL_DIR", str(DEFAULT_MODEL_DIR)),
@@ -556,8 +569,15 @@ def main():
     parser.add_argument(
         "--gallery",
         default=env("VOICEPRINT_GALLERY", str(DEFAULT_GALLERY_PATH)),
-        help="声纹库 JSON 路径",
+        help="声纹库 JSON 路径（默认 work/diarization/json/voiceprints.json）",
     )
+    parser.add_argument(
+        "--bin-dir",
+        default=env("DIARIZE_BIN_DIR", str(DEFAULT_BIN_DIR)),
+        help="二进制中间文件（*.npy 声纹特征缓存）目录（默认 work/diarization/bin）",
+    )
+    parser.add_argument("--save-binary-cache", action="store_true",
+                        help="将子窗嵌入等二进制中间文件保存到 --bin-dir")
     parser.add_argument("--save-gallery", action="store_true", help="将本次聚类出的新说话人声纹落盘到声纹库")
     parser.add_argument("--enroll", help="注册已知说话人声纹，格式: 姓名=音频路径")
     parser.add_argument("--match-threshold", type=float, default=0.55,
@@ -592,7 +612,13 @@ def main():
     if not audio_path.is_file():
         fail(f"找不到音频文件：{audio_path}")
 
-    out_path = Path(args.output) if args.output else audio_path.with_suffix(".speakers.json")
+    if args.output:
+        out_path = Path(args.output)
+    elif is_within(audio_path, WORK_DIR):
+        out_path = WORK_DIARIZATION_JSON_DIR / f"{audio_path.stem}.speakers.json"
+    else:
+        out_path = audio_path.with_suffix(".speakers.json")
+    bin_dir = Path(args.bin_dir) if args.bin_dir else DEFAULT_BIN_DIR
     result = diarize_audio(
         audio_path=audio_path,
         model_dir=model_dir,
@@ -606,6 +632,8 @@ def main():
         min_cluster_sec=args.min_cluster_sec,
         min_segment_sec=args.min_segment_sec,
         device=args.device,
+        bin_dir=bin_dir,
+        save_binary_cache=args.save_binary_cache,
     )
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")

@@ -5,7 +5,7 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
-from common import ffmpeg_cut
+from common import WORK_TEMP_DIR, ffmpeg_cut
 from transcribe_fsm import RepairGate, repair_skip_reason
 
 
@@ -180,10 +180,10 @@ def repair_segments(model, audio, segments, policy=RepairPolicy(),
 
         original_score = float(segment.avg_logprob)
         candidates = []
+        crop_dir = WORK_TEMP_DIR / "asr-repair"
+        crop_dir.mkdir(parents=True, exist_ok=True)
         for attempt_number in range(1, attempts + 1):
             beam = 5
-            crop_dir = Path(audio).parent / ".asr-repair"
-            crop_dir.mkdir(parents=True, exist_ok=True)
             crop_path = crop_dir / f"{Path(audio).stem}-repair-{index + 1}-{attempt_number}.wav"
             start = max(0.0, float(segment.start) - policy.padding)
             end = float(segment.end) + policy.padding
@@ -222,6 +222,11 @@ def repair_segments(model, audio, segments, policy=RepairPolicy(),
                 candidates.append(candidate)
             except (OSError, RuntimeError, subprocess.SubprocessError, ValueError):
                 report.failed += 1
+            finally:
+                try:
+                    crop_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
         best, reason, rejected = select_attempt(
             original_score, candidates, policy)

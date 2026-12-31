@@ -15,9 +15,9 @@ import requests
 from tqdm import tqdm
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from common import (Cue, complete_numbers, env, fail, load_env, load_terms_file,
-                    estimate_tokens, numbered_subset, parse_srt,
-                    write_srt)  # noqa: E402
+from common import (Cue, WORK_DIR, WORK_TEMP_DIR, complete_numbers, env, fail,
+                    is_within, load_env, load_terms_file, estimate_tokens,
+                    numbered_subset, parse_srt, write_srt)  # noqa: E402
 
 _DEFAULT_NUM_CTX = 1800
 _DEFAULT_MAX_INPUT_TOKENS = 900
@@ -307,11 +307,14 @@ def main(argv=None):
         if not reference_text:
             fail(f"Hy-MT 参考文档为空: {reference_path}")
 
+    stem = src.name[:-len(".ja.srt")] if src.name.endswith(".ja.srt") else src.stem
     if args.output:
         out = Path(args.output)
+    elif is_within(src, WORK_DIR):
+        out = WORK_TEMP_DIR / f"{stem}.zh.srt"
     else:
-        stem = src.name[:-len(".ja.srt")] if src.name.endswith(".ja.srt") else src.stem
         out = src.with_name(stem + ".zh.srt")
+    out.parent.mkdir(parents=True, exist_ok=True)
     checkpoint = out.with_name(out.name + ".translation-checkpoint.json")
     fingerprint = hashlib.sha256(json.dumps({
         "source": source_text, "model": args.ollama_model,

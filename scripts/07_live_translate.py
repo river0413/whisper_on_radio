@@ -34,7 +34,7 @@ import requests
 SCRIPTS_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPTS_DIR))
 import transcribe_fsm  # noqa: E402
-from common import (Cue, ROOT, complete_numbers, env, fail,
+from common import (Cue, ROOT, WORK_LIVE_DIR, complete_numbers, env, fail,
                     format_ts, load_env, merge_bilingual, write_srt)  # noqa: E402
 
 SAMPLE_RATE = 16000
@@ -156,8 +156,6 @@ class SubtitleStore:
         if not cues:
             return {}
         output_prefix.parent.mkdir(parents=True, exist_ok=True)
-        ja_path = output_prefix.with_name(output_prefix.name + ".ja.srt")
-        zh_path = output_prefix.with_name(output_prefix.name + ".zh.srt")
         bi_path = output_prefix.with_name(output_prefix.name + ".zh-ja.srt")
         json_path = output_prefix.with_name(output_prefix.name + ".json")
 
@@ -169,10 +167,6 @@ class SubtitleStore:
             c.zh if c.zh else ("" if final_pass else "[翻译中...]")
             for c in cues
         ]
-        zh_cues = [
-            Cue(i, format_ts(c.start), format_ts(c.end), t, c.avg_logprob)
-            for i, (c, t) in enumerate(zip(cues, zh_texts), 1)
-        ]
         bi_cues = merge_bilingual(ja_cues, zh_texts)
         payload = {
             "version": 1,
@@ -182,13 +176,9 @@ class SubtitleStore:
             "subtitles": [c.to_subtitle_dict() for c in cues],
         }
 
-        _atomic_write_srt(ja_cues, ja_path, include_confidence=True)
-        _atomic_write_srt(zh_cues, zh_path, include_confidence=False)
         _atomic_write_srt(bi_cues, bi_path, include_confidence=False)
         _atomic_write_json(payload, json_path)
         return {
-            "ja": ja_path,
-            "zh": zh_path,
             "bilingual": bi_path,
             "json": json_path,
         }
@@ -913,7 +903,7 @@ def run_live_pipeline(args) -> int:
 
     fast_model = resolve_fast_model(args.ollama_model)
     out_prefix = Path(args.output_prefix) if args.output_prefix else (
-        ROOT / "work" / f"live_{time.strftime('%Y%m%d_%H%M%S')}"
+        WORK_LIVE_DIR / f"live_{time.strftime('%Y%m%d_%H%M%S')}"
     )
 
     store = SubtitleStore()
@@ -1218,7 +1208,7 @@ def main(argv=None):
     p.add_argument("--list-devices", action="store_true", help="列出本机可用 DirectShow 音频设备")
     p.add_argument("--list-loopback", action="store_true",
                    help="列出可采集系统播放音频的 WASAPI Loopback 输出设备")
-    p.add_argument("-o", "--output-prefix", help="输出 SRT 前缀，默认 work/live_<时间戳>")
+    p.add_argument("-o", "--output-prefix", help="输出 SRT 前缀，默认 work/live/live_<时间戳>")
     p.add_argument("--model", default=env("WHISPER_MODEL", "large-v3-turbo"))
     p.add_argument("--device", default=env("WHISPER_DEVICE", "auto"),
                    help="ASR 运行设备：auto / cuda / cpu")

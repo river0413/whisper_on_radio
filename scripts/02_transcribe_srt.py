@@ -11,8 +11,8 @@ from tqdm import tqdm
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import transcribe_fsm  # noqa: E402
 import transcribe_separation  # noqa: E402
-from common import (Cue, ROOT, env, fail, format_ts, load_env,
-                    timestamp_seconds, write_srt)  # noqa: E402
+from common import (Cue, ROOT, WORK_DIR, WORK_TEMP_DIR, env, fail, format_ts,
+                    is_within, load_env, timestamp_seconds, write_srt)  # noqa: E402
 
 MAX_CUE_DURATION = 5.0
 DEFAULT_QWEN_ASSIST_THRESHOLD = math.log(0.85)
@@ -164,7 +164,7 @@ def _apply_vocal_separation(model, audio, segments, args):
     start, duration = windows[0]
     output_dir = (Path(args.separation_output_dir).resolve()
                   if args.separation_output_dir
-                  else ROOT / "work" / "vocal-separation")
+                  else WORK_TEMP_DIR / "vocal-separation")
     output_dir.mkdir(parents=True, exist_ok=True)
 
     clip = output_dir / f"{audio.stem}-{start:.3f}-{duration:.3f}.wav"
@@ -203,12 +203,26 @@ def _apply_vocal_separation(model, audio, segments, args):
     ]
     replaced = sorted(outside + offset_segments,
                       key=lambda segment: float(segment.start))
-    manifest = transcribe_separation.build_manifest(
-        clip, vocals, start, duration,
-        "low_confidence_vocal_separation",
-        output_dir / f"{audio.stem}-{start:.3f}-separation.json",
-    )
-    print(f"人声分离窗口已合并，清单: {manifest}", file=sys.stderr)
+    if is_within(output_dir, WORK_TEMP_DIR):
+        for temp_wav in (clip, vocals):
+            try:
+                Path(temp_wav).unlink(missing_ok=True)
+            except OSError:
+                pass
+        sep_dir = output_dir / "separated"
+        if sep_dir.is_dir():
+            for leftover in sep_dir.glob("*.wav"):
+                try:
+                    leftover.unlink(missing_ok=True)
+                except OSError:
+                    pass
+    else:
+        manifest = transcribe_separation.build_manifest(
+            clip, vocals, start, duration,
+            "low_confidence_vocal_separation",
+            output_dir / f"{audio.stem}-{start:.3f}-separation.json",
+        )
+        print(f"人声分离窗口已合并，清单: {manifest}", file=sys.stderr)
     return replaced
 
 
@@ -292,7 +306,7 @@ def main(argv=None):
                    help="人声分离窗口长度秒数（默认 300）")
     p.add_argument("--separation-output-dir",
                    default=env("WHISPER_VOCAL_OUTPUT", ""),
-                   help="BS-RoFormer 分离结果目录（默认 work/vocal-separation）")
+                   help="BS-RoFormer 分离结果目录（默认 work/temp/vocal-separation）")
     p.add_argument("--separation-python",
                    default=env("VOCAL_SEPARATION_PYTHON",
                               r"D:\audio\.venv\Scripts\python.exe"),
@@ -327,11 +341,19 @@ def main(argv=None):
     audio = Path(args.audio)
     if not audio.is_file():
         fail(f"找不到音频: {audio}")
+    def _resolve_ja_out() -> Path:
+        if args.output:
+            return Path(args.output)
+        if is_within(audio, WORK_DIR):
+            return WORK_TEMP_DIR / f"{audio.stem}.ja.srt"
+        return audio.with_suffix(".ja.srt")
+
     if args.backend == "qwen3":
         cues = _transcribe_qwen(args, audio)
         if not cues:
             fail("Qwen forced aligner 未生成可输出的字幕")
-        out = Path(args.output) if args.output else audio.with_suffix(".ja.srt")
+        out = _resolve_ja_out()
+        out.parent.mkdir(parents=True, exist_ok=True)
         write_srt(cues, out)
         print(out)
         return
@@ -412,7 +434,8 @@ def main(argv=None):
         cues = run("cpu", "int8" if args.compute_type == "auto" else args.compute_type)
     if not cues:
         fail("清洗后没有可输出的字幕")
-    out = Path(args.output) if args.output else audio.with_suffix(".ja.srt")
+    out = _resolve_ja_out()
+    out.parent.mkdir(parents=True, exist_ok=True)
     write_srt(cues, out)
     print(out)
 

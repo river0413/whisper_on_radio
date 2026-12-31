@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 from tqdm import tqdm
 
-from common import Cue, fail, ffmpeg_cut, format_ts
+from common import Cue, WORK_TEMP_DIR, fail, ffmpeg_cut, format_ts
 
 
 class QwenDependencyError(ImportError):
@@ -93,7 +93,8 @@ class Qwen3Runner:
             return segments
 
         result_segments = list(segments)
-        with tempfile.TemporaryDirectory(prefix="qwen3_assist_") as temp_dir:
+        WORK_TEMP_DIR.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="qwen3_assist_", dir=str(WORK_TEMP_DIR)) as temp_dir:
             for index, segment in candidates:
                 try:
                     replacement = self._assist_segment(
@@ -215,7 +216,8 @@ def transcribe_full(args, audio, merge_sentence_cues):
         starts.append(starts[-1] + stride)
 
     aligned_cues = []
-    with tempfile.TemporaryDirectory(prefix="qwen3_asr_") as temp_dir:
+    WORK_TEMP_DIR.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="qwen3_asr_", dir=str(WORK_TEMP_DIR)) as temp_dir:
         with tqdm(total=duration, desc="Qwen3-ASR+ForcedAligner",
                   unit="s", file=sys.stderr) as progress:
             for chunk_index, chunk_start in enumerate(starts):

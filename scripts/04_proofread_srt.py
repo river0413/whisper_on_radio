@@ -12,9 +12,11 @@ from pykakasi import kakasi
 from tqdm import tqdm
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from common import (Cue, complete_numbers, env, fail, load_env, load_terms_file,  # noqa: E402
-                    format_ts, merge_bilingual, numbered_subset, parse_srt,
-                    read_srt_file, timestamp_seconds, write_srt)
+from common import (Cue, WORK_DIR, WORK_SUBTITLES_DIR, WORK_TEMP_DIR,  # noqa: E402
+                    complete_numbers, env, fail, format_ts, is_within,
+                    load_env, load_terms_file, merge_bilingual,
+                    numbered_subset, parse_srt, read_srt_file,
+                    timestamp_seconds, write_srt)
 
 _PROOFREAD_SYSTEM_PROMPT = (
     "你是日语广播字幕校对员。根据日文原文校对中文初译，确保准确、自然、适合字幕阅读，"
@@ -986,6 +988,10 @@ def main(argv=None):
                    help="短句合并的每条字幕最大字符数（默认 12）")
     p.add_argument("--merge-gap", type=float, default=0.5,
                    help="短句合并允许的最大字幕间隔秒数（默认 0.5）")
+    p.add_argument("--cleanup-temp", action="store_true",
+                   help="输出成功后删除中间日语 .ja.srt 和中文初译 .zh.srt")
+    p.add_argument("--keep-temp", action="store_true",
+                   help="保留 work/temp 下的中间日语和中文初译 SRT")
     args = p.parse_args(argv)
     if not math.isfinite(args.confidence_threshold):
         fail("--confidence-threshold 必须是有限数字")
@@ -1140,7 +1146,13 @@ def main(argv=None):
     if token_usage is not None:
         token_usage.report()
 
-    out = Path(args.output) if args.output else src.with_name(stem + ".zh-ja.srt")
+    if args.output:
+        out = Path(args.output)
+    elif is_within(src, WORK_DIR):
+        out = WORK_SUBTITLES_DIR / f"{stem}.zh-ja.srt"
+    else:
+        out = src.with_name(stem + ".zh-ja.srt")
+    out.parent.mkdir(parents=True, exist_ok=True)
     if args.lyrics_reference or args.no_merge_short:
         output_cues = merge_bilingual(source_cues, translations)
     else:
@@ -1169,6 +1181,14 @@ def main(argv=None):
     output_cues = _wrap_long_subtitle_lines(output_cues)
     write_srt(output_cues, out, include_confidence=False)
     write_srt(review_cues, romaji_out, include_confidence=False)
+    if not args.keep_temp:
+        if args.cleanup_temp or is_within(src, WORK_TEMP_DIR):
+            src.unlink(missing_ok=True)
+        if args.zh_srt:
+            zh_path = Path(args.zh_srt)
+            if zh_path != out and (args.cleanup_temp or is_within(zh_path, WORK_TEMP_DIR)):
+                zh_path.unlink(missing_ok=True)
+                zh_path.with_name(zh_path.name + ".translation-checkpoint.json").unlink(missing_ok=True)
     print(out)
     print(romaji_out)
 

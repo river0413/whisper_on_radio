@@ -8,7 +8,7 @@ from pathlib import Path
 from tqdm import tqdm
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from common import ROOT, fail  # noqa: E402
+from common import WORK_TEMP_DIR, fail  # noqa: E402
 
 
 def _duration_seconds(src):
@@ -30,7 +30,7 @@ def _duration_seconds(src):
 def main(argv=None):
     p = argparse.ArgumentParser(description="本地音频 -> 16kHz 单声道 WAV")
     p.add_argument("input", help="本地音频/视频文件")
-    p.add_argument("-o", "--output", help="输出 WAV 路径，默认 work/<名称>.wav")
+    p.add_argument("-o", "--output", help="输出 WAV 路径，默认 work/temp/<名称>.wav")
     args = p.parse_args(argv)
 
     src = Path(args.input)
@@ -39,7 +39,7 @@ def main(argv=None):
     if not shutil.which("ffmpeg"):
         fail("未找到 ffmpeg，请先安装并加入 PATH")
 
-    out = Path(args.output) if args.output else ROOT / "work" / f"{src.stem}.wav"
+    out = Path(args.output) if args.output else WORK_TEMP_DIR / f"{src.stem}.wav"
     out.parent.mkdir(parents=True, exist_ok=True)
     cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i", str(src),
            "-vn", "-ac", "1", "-ar", "16000", "-progress", "pipe:1",

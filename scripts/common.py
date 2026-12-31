@@ -10,6 +10,22 @@ from math import ceil, isfinite
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+WORK_DIR = ROOT / "work"
+WORK_TEMP_DIR = WORK_DIR / "temp"
+WORK_SUBTITLES_DIR = WORK_DIR / "subtitles"
+WORK_DIARIZATION_DIR = WORK_DIR / "diarization"
+WORK_DIARIZATION_JSON_DIR = WORK_DIARIZATION_DIR / "json"
+WORK_DIARIZATION_BIN_DIR = WORK_DIARIZATION_DIR / "bin"
+WORK_LIVE_DIR = WORK_DIR / "live"
+
+
+def is_within(path: Path, parent: Path) -> bool:
+    """Return True if path resides inside parent (after resolving)."""
+    try:
+        path.resolve().relative_to(parent.resolve())
+        return True
+    except ValueError:
+        return False
 
 
 def load_env(path=None):

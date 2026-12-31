@@ -80,16 +80,16 @@ $qwenPython = 'G:\Python\venv-qwen-asr\Scripts\python.exe'
 & $qwenPython -m pip install -r requirements-diarization.txt
 ```
 
-转换音频后可单独运行说话人分析。默认按 2 位说话人聚类；用 `--num-speakers` 指定人数（三人节目传 3），`--save-gallery` 会把未能匹配到声纹库的新说话人以 `SPEAKER_xx` 存入默认的 `work\voiceprints.json`：
+转换音频后可单独运行说话人分析。默认按 2 位说话人聚类；用 `--num-speakers` 指定人数（三人节目传 3），`--save-gallery` 会把未能匹配到声纹库的新说话人以 `SPEAKER_xx` 存入默认的 `work\diarization\json\voiceprints.json`：
 
 ```powershell
-& $qwenPython scripts\01b_diarize_speakers.py ".\work\radio.wav" `
+& $qwenPython scripts\01b_diarize_speakers.py ".\work\temp\radio.wav" `
   --model-dir ".\models\speechbrain" `
   --num-speakers 3 `
   --save-gallery
 ```
 
-输出 `<音频名>.speakers.json`，包含每段语音的起止时间、说话人（匹配到声纹库时为人名，否则为 `SPEAKER_xx`）和置信度。可用 `--match-threshold`（默认 0.55）调整簇质心与声纹库的余弦相似度阈值，`--window-sec` / `--step-sec` 调整子窗时长与步长，`--merge-threshold` / `--min-cluster-sec` 控制簇合并与吸收。
+结果 JSON 默认输出到 `work\diarization\json\<音频名>.speakers.json`（若传入 `--save-binary-cache`，二进制中间文件 `*.npy` 会存入 `work\diarization\bin\`），包含每段语音的起止时间、说话人（匹配到声纹库时为人名，否则为 `SPEAKER_xx`）和置信度。可用 `--match-threshold`（默认 0.55）调整簇质心与声纹库的余弦相似度阈值，`--window-sec` / `--step-sec` 调整子窗时长与步长，`--merge-threshold` / `--min-cluster-sec` 控制簇合并与吸收。
 
 也可使用 `--enroll "姓名=音频.wav"` 将已知说话人的干净语音注册到声纹库。
 
@@ -209,14 +209,16 @@ python scripts/02_transcribe_srt.py input.wav --retry-low-confidence 2 --asr-tra
 
 默认开启校对推理，且模板的 `PROOFREAD_MAX_TOKENS` 上限较高。请根据模型能力和 API 预算调整 `.env` 中的 `PROOFREAD_THINKING`、`PROOFREAD_LINES` 和 `PROOFREAD_MAX_TOKENS`。关闭推理时，可从每批 50 条、`PROOFREAD_MAX_TOKENS=8192` 开始。
 
-默认输出到 `work\`，例如：
+默认按类型分类输出到 `work\` 子目录，并在完成后自动清理中途临时文件（`.wav`、`.ja.srt`、`.zh.srt` 等）：
 
-| 文件 | 内容 |
+| 目录 / 文件 | 内容 |
 |---|---|
-| `radio.wav` | 转换后的音频 |
-| `radio.ja.srt` | 日文转录 |
-| `radio.zh.srt` | 中文初译 |
-| `radio.zh-ja.srt` | 最终中日双语字幕，每条先日文后中文 |
+| `work\temp\` | 临时 16 kHz WAV 及中途日文/中文中间稿（用完即删） |
+| `work\subtitles\<名称>.zh-ja.srt` | 最终中日双语字幕，每条先日文后中文 |
+| `work\subtitles\<名称>.zh-ja-romaji.srt` | 附带罗马音的双语校对字幕 |
+| `work\diarization\json\` | 说话人识别结果 JSON（`*.speakers.json` 与 `voiceprints.json`） |
+| `work\diarization\bin\` | 说话人识别二进制中间文件（`*.npy`） |
+| `work\live\` | 实时翻译输出的 `.zh-ja.srt` 与 `.json`（GUI 未导出/打开时关闭会提示删除） |
 
 `work\`、`models\`、音频文件和 `.env` 均已加入 `.gitignore`，不会随源码提交。首次下载模型或处理长音频时，运行时间和磁盘占用可能较大。
 
@@ -225,18 +227,18 @@ python scripts/02_transcribe_srt.py input.wav --retry-low-confidence 2 --asr-tra
 如果需要检查或重复执行某个阶段，可以单独运行脚本：
 
 ```powershell
-# 转换音频；默认输出 work\radio.wav
+# 转换音频；默认输出 work\temp\radio.wav
 python scripts\01_get_audio.py ".\radio.mp3"
 
-# 日语转录；默认生成与输入 WAV 同目录的 radio.ja.srt
-python scripts\02_transcribe_srt.py ".\work\radio.wav"
+# 日语转录；work 内音频默认生成 work\temp\radio.ja.srt
+python scripts\02_transcribe_srt.py ".\work\temp\radio.wav"
 
-# Ollama / Hy-MT 本地初译；默认生成 radio.zh.srt
-python scripts\03_translate_srt.py ".\work\radio.ja.srt"
+# Ollama / Hy-MT 本地初译；work 内字幕默认生成 work\temp\radio.zh.srt
+python scripts\03_translate_srt.py ".\work\temp\radio.ja.srt"
 
-# 校对初译；默认生成中日双语字幕
-python scripts\04_proofread_srt.py ".\work\radio.ja.srt" `
-  --zh-srt ".\work\radio.zh.srt"
+# 校对初译；默认生成 work\subtitles\radio.zh-ja.srt 与 radio.zh-ja-romaji.srt，并清理 temp 中间稿
+python scripts\04_proofread_srt.py ".\work\temp\radio.ja.srt" `
+  --zh-srt ".\work\temp\radio.zh.srt"
 ```
 
 只精修质量门控标记的可疑/疑难字幕，可加 `--suspects-only`，减少发送给 DeepSeek 的内容：
@@ -335,7 +337,7 @@ python scripts\07_live_translate.py ".\radio.mp3" --source-type file --pace 1.0
 .\scripts\06_mux_video.ps1 -Audio ".\work\radio.wav" -Image ".\cover.jpg"
 ```
 
-脚本会自动在音频所在目录和 `work\` 中查找同名字幕，依次尝试 `.zh-ja.srt`（中日双语）、`.zh.srt`、`.ja.srt`；`-Image` 省略时查找 `cover.jpg`、`封面.png` 等，都找不到则使用纯色背景。
+脚本会自动在音频所在目录、`work\subtitles\` 和 `work\` 中查找同名字幕，依次尝试 `.zh-ja.srt`（中日双语）、`.zh-ja-romaji.srt`、`.zh.srt`、`.ja.srt`；`-Image` 省略时查找 `cover.jpg`、`封面.png` 等，都找不到则使用纯色背景。
 
 常用参数：
 

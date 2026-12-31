@@ -26,6 +26,9 @@ ROOT = Path(__file__).resolve().parent
 RUN_ALL = ROOT / "run_all.ps1"
 LIVE_SCRIPT = ROOT / "scripts" / "07_live_translate.py"
 WORK_DIR = ROOT / "work"
+WORK_SUBTITLES_DIR = WORK_DIR / "subtitles"
+WORK_TEMP_DIR = WORK_DIR / "temp"
+WORK_LIVE_DIR = WORK_DIR / "live"
 
 PALETTE = {
     "bg": "#F3F6FA",
@@ -550,6 +553,62 @@ def resolve_setting(dotenv: dict[str, str], name: str, default: str = "") -> str
     return os.environ.get(name) or dotenv.get(name) or default
 
 
+def fetch_ollama_models(ollama_host: str) -> list[str]:
+    """Query locally installed Ollama models from /api/tags, falling back to `ollama list`."""
+    host = ollama_host.rstrip("/")
+    if host:
+        try:
+            with urllib.request.urlopen(f"{host}/api/tags", timeout=2) as resp:
+                if resp.status == 200:
+                    data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                    models = [
+                        str(item.get("name") or item.get("model") or "").strip()
+                        for item in data.get("models", [])
+                        if isinstance(item, dict)
+                    ]
+                    models = [m for m in models if m]
+                    if models:
+                        return models
+        except (urllib.error.URLError, TimeoutError, ValueError, json.JSONDecodeError):
+            pass
+
+    ollama_cmd = shutil.which("ollama")
+    if ollama_cmd:
+        try:
+            proc = subprocess.run(
+                [ollama_cmd, "list"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=3,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                check=False,
+            )
+            if proc.returncode == 0:
+                models = []
+                for idx, line in enumerate(proc.stdout.splitlines()):
+                    stripped = line.strip()
+                    if not stripped or (idx == 0 and stripped.upper().startswith("NAME")):
+                        continue
+                    name = stripped.split()[0].strip()
+                    if name:
+                        models.append(name)
+                if models:
+                    return models
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return []
+
+
+def pick_preferred_model(models: list[str], keywords: tuple[str, ...]) -> str:
+    for kw in keywords:
+        for name in models:
+            if kw in name.lower():
+                return name
+    return models[0] if models else ""
+
+
 def find_powershell() -> str:
     for candidate in ("pwsh", "powershell"):
         found = shutil.which(candidate)
@@ -960,7 +1019,7 @@ class SubtitleOverlay(tk.Toplevel):
             ja = cue.get("ja") or cue.get("text")
             if cue_id is not None and ja is not None:
                 self.add_final(int(cue_id), str(ja))
-        elif etype in ("translation", "translation_delta"):
+        elif etype == "translation":
             cue_id = event.get("cue_id")
             zh = event.get("zh")
             if cue_id is not None and zh is not None:
@@ -1003,7 +1062,7 @@ class RadioConsoleApp(tk.Tk):
         self.dpi = get_window_dpi(self)
         self.ui_scale = max(0.85, min(self.dpi / 96.0, 3.0))
         self.tk.call("tk", "scaling", self.dpi / 72.0)
-        self.title("Whisper on Radio · 日语广播实时翻译与字幕控制台")
+        self.title("日语广播实时翻译控制台")
         width, height, min_width, min_height = fit_window_to_display(
             self.winfo_screenwidth(),
             self.winfo_screenheight(),
@@ -1022,6 +1081,8 @@ class RadioConsoleApp(tk.Tk):
         self.live_process: subprocess.Popen[str] | None = None
         self.live_worker: threading.Thread | None = None
         self.live_saved_paths: dict[str, str] = {}
+        self._live_kept: bool = False
+        self._unkept_live_files: set[str] = set()
         self.live_cue_marks: dict[int, tuple[str, str]] = {}
         self._live_cues: dict[int, dict] = {}
         self._live_gpu_parts: dict[str, str] = {"asr": "-", "llm": "-"}
@@ -1031,6 +1092,7 @@ class RadioConsoleApp(tk.Tk):
         self._setup_styles()
         self._init_vars()
         self._build_ui()
+        self.protocol("WM_DELETE_WINDOW", self._on_app_close)
         self.reload_config()
         self.after(80, self._poll_queue)
 
@@ -1211,7 +1273,19 @@ class RadioConsoleApp(tk.Tk):
         self.var_status_deepseek = tk.StringVar(value="检测中...")
 
         self.var_stage = tk.StringVar(value="空闲")
+        self.var_live_source_mode_label = tk.StringVar(value="系统播放音频 (仅系统声音)")
+        self.var_status_summary = tk.StringVar(value="检测中...")
+        self._status_expanded = False
+        self._ollama_models: list[str] = []
         self.status_labels: dict[str, tk.Label] = {}
+
+    _LIVE_SOURCE_MODES: tuple[tuple[str, str], ...] = (
+        ("loopback", "系统播放音频 (仅系统声音)"),
+        ("file", "本地文件 (边播边译)"),
+        ("stream", "网络流 URL"),
+        ("device", "本机录音设备"),
+        ("json", "ASR JSON 回放"),
+    )
 
     def _build_ui(self) -> None:
         container = ttk.Frame(
@@ -1222,25 +1296,77 @@ class RadioConsoleApp(tk.Tk):
         container.pack(fill=tk.BOTH, expand=True)
 
         # 顶部标题与服务状态栏
-        header = ttk.Frame(container, style="App.TFrame")
-        header.pack(fill=tk.X, pady=(0, self._s(12)))
+        self.header_frame = ttk.Frame(container, style="App.TFrame")
+        self.header_frame.pack(fill=tk.X, pady=(0, self._s(10)))
 
-        title_col = ttk.Frame(header, style="App.TFrame")
-        title_col.pack(side=tk.LEFT)
-        ttk.Label(title_col, text="Whisper on Radio", style="HeaderTitle.TLabel").pack(anchor=tk.W)
-        ttk.Label(title_col, text="日语广播转录 · HY_MT_MODEL_FAST 实时翻译 · DeepSeek 双语校对",
-                  style="HeaderSub.TLabel").pack(anchor=tk.W)
+        title_col = ttk.Frame(self.header_frame, style="App.TFrame")
+        title_col.pack(side=tk.LEFT, anchor=tk.CENTER)
+        ttk.Label(title_col, text="日语广播实时翻译控制台", style="HeaderTitle.TLabel").pack(side=tk.LEFT)
 
-        btn_col = ttk.Frame(header, style="App.TFrame")
-        btn_col.pack(side=tk.RIGHT, anchor=tk.S)
+        # 紧凑状态绿点（点击展开/收起具体状态）
+        self.status_toggle_frame = tk.Frame(
+            title_col,
+            bg=PALETTE["bg"],
+            cursor="hand2",
+            padx=self._s(8),
+            pady=self._s(3),
+        )
+        self.status_toggle_frame.pack(side=tk.LEFT, padx=(self._s(12), 0))
+        dot_size = self._s(12)
+        self.status_dot_canvas = tk.Canvas(
+            self.status_toggle_frame,
+            width=dot_size,
+            height=dot_size,
+            bg=PALETTE["bg"],
+            bd=0,
+            highlightthickness=0,
+            cursor="hand2",
+        )
+        self.status_dot_canvas.pack(side=tk.LEFT, pady=self._s(1))
+        self._status_dot_id = self.status_dot_canvas.create_oval(
+            self._s(1),
+            self._s(1),
+            dot_size - self._s(1),
+            dot_size - self._s(1),
+            fill="#94A3B8",
+            outline="",
+        )
+        self.status_summary_label = tk.Label(
+            self.status_toggle_frame,
+            textvariable=self.var_status_summary,
+            bg=PALETTE["bg"],
+            fg=PALETTE["muted"],
+            font=(UI_FONT_FAMILY, 9),
+            cursor="hand2",
+        )
+        self.status_summary_label.pack(side=tk.LEFT, padx=(self._s(5), self._s(2)))
+        self.status_chevron_label = tk.Label(
+            self.status_toggle_frame,
+            text="▸",
+            bg=PALETTE["bg"],
+            fg=PALETTE["muted"],
+            font=(UI_FONT_FAMILY, 9),
+            cursor="hand2",
+        )
+        self.status_chevron_label.pack(side=tk.LEFT)
+        for widget in (
+            self.status_toggle_frame,
+            self.status_dot_canvas,
+            self.status_summary_label,
+            self.status_chevron_label,
+        ):
+            widget.bind("<Button-1>", self._toggle_status_details)
+
+        btn_col = ttk.Frame(self.header_frame, style="App.TFrame")
+        btn_col.pack(side=tk.RIGHT, anchor=tk.CENTER)
         ttk.Button(btn_col, text="重载 .env", style="Secondary.TButton", command=self.reload_config).pack(
             side=tk.RIGHT, padx=(self._s(7), 0))
         ttk.Button(btn_col, text="刷新状态", style="Secondary.TButton", command=self.check_services).pack(
             side=tk.RIGHT)
 
-        # 服务状态胶囊卡片
+        # 服务状态胶囊卡片（默认折叠，点击绿点展开）
         status_card = self._make_card(container, padding=(14, 8))
-        status_card.master.pack(fill=tk.X, pady=(0, self._s(12)))
+        self.status_card_outer = status_card.master
 
         items = [
             ("main", "主 Python", self.var_status_main_py),
@@ -1278,44 +1404,56 @@ class RadioConsoleApp(tk.Tk):
 
         self.live_scroll = ScrollableFrame(self.notebook, style="App.TFrame", scale=self.ui_scale)
         self.batch_scroll = ScrollableFrame(self.notebook, style="App.TFrame", scale=self.ui_scale)
+        self.settings_scroll = ScrollableFrame(self.notebook, style="App.TFrame", scale=self.ui_scale)
         self.tab_live = self.live_scroll.content
         self.tab_batch = self.batch_scroll.content
+        self.tab_settings = self.settings_scroll.content
         self.tab_live.configure(padding=(0, self._s(8), 0, 0))
         self.tab_batch.configure(padding=(0, self._s(8), 0, 0))
+        self.tab_settings.configure(padding=(0, self._s(8), 0, 0))
         self.notebook.add(self.live_scroll, text="  实时翻译 (Live)  ")
         self.notebook.add(self.batch_scroll, text="  离线批处理 (Batch)  ")
+        self.notebook.add(self.settings_scroll, text="  设置 (Settings)  ")
 
         self._build_live_tab(self.tab_live)
         self._build_batch_tab(self.tab_batch)
+        self._build_settings_tab(self.tab_settings)
+
+    def _toggle_status_details(self, _event: tk.Event | None = None) -> None:
+        self._status_expanded = not self._status_expanded
+        if self._status_expanded:
+            self.status_card_outer.pack(
+                fill=tk.X,
+                pady=(0, self._s(10)),
+                after=self.header_frame,
+            )
+            self.status_chevron_label.configure(text="▾")
+        else:
+            self.status_card_outer.pack_forget()
+            self.status_chevron_label.configure(text="▸")
 
     def _build_live_tab(self, parent: ttk.Frame) -> None:
-        # 1. 音频源与实时参数卡片
-        src_card = self._make_card(parent, title="实时节目源与参数", padding=(14, 10))
+        # 1. 音频源卡片
+        src_card = self._make_card(parent, title="实时节目源", padding=(14, 10))
         src_card.master.pack(fill=tk.X, pady=(0, self._s(10)))
 
-        mode_row = FlowFrame(src_card, style="Card.TFrame", scale=self.ui_scale, gap_x=12, gap_y=5)
-        mode_row.pack(fill=tk.X, pady=(0, self._s(7)))
-        mode_row.add(ttk.Label(mode_row, text="输入模式:", style="Card.TLabel", width=12))
-        for val, text in (
-            ("loopback", "系统播放音频 (仅系统声音)"),
-            ("file", "本地文件 (边播边译)"),
-            ("stream", "网络流 URL"),
-            ("device", "本机录音设备"),
-            ("json", "ASR JSON 回放"),
-        ):
-            mode_row.add(
-                ttk.Radiobutton(
-                    mode_row,
-                    text=text,
-                    value=val,
-                    variable=self.var_live_source_type,
-                    style="Card.TRadiobutton",
-                    command=self._on_live_source_type_change,
-                )
-            )
+        mode_row = ttk.Frame(src_card, style="Card.TFrame")
+        mode_row.pack(fill=tk.X, pady=(0, self._s(8)))
+        ttk.Label(mode_row, text="输入模式:", style="Card.TLabel", width=12).pack(
+            side=tk.LEFT, padx=(0, self._s(6))
+        )
+        self.live_mode_combo = ttk.Combobox(
+            mode_row,
+            textvariable=self.var_live_source_mode_label,
+            values=[label for _, label in self._LIVE_SOURCE_MODES],
+            state="readonly",
+            width=30,
+        )
+        self.live_mode_combo.pack(side=tk.LEFT)
+        self.live_mode_combo.bind("<<ComboboxSelected>>", self._on_live_mode_selected)
 
         input_row = ttk.Frame(src_card, style="Card.TFrame")
-        input_row.pack(fill=tk.X, pady=(0, self._s(9)))
+        input_row.pack(fill=tk.X)
         input_row.columnconfigure(1, weight=1)
         ttk.Label(input_row, text="音频源:", style="Card.TLabel", width=12).grid(
             row=0, column=0, sticky=tk.W, padx=(0, self._s(6))
@@ -1331,69 +1469,6 @@ class RadioConsoleApp(tk.Tk):
             command=self._pick_live_source,
         )
         self.btn_live_browse.grid(row=0, column=2, sticky=tk.E)
-
-        opt_row = FlowFrame(src_card, style="Card.TFrame", scale=self.ui_scale, gap_x=18, gap_y=8)
-        opt_row.pack(fill=tk.X)
-        model_group = ttk.Frame(opt_row, style="Card.TFrame")
-        ttk.Label(model_group, text="快速翻译模型:", style="Muted.TLabel").pack(side=tk.LEFT)
-        ttk.Label(
-            model_group,
-            textvariable=self.var_hy_model_fast,
-            style="CardTitle.TLabel",
-            foreground=PALETTE["accent"],
-        ).pack(side=tk.LEFT, padx=(self._s(5), 0))
-        opt_row.add(model_group)
-
-        for label, variable, width in (
-            ("窗口(秒)", self.var_live_window, 5),
-            ("重叠(秒)", self.var_live_overlap, 5),
-            ("Beam", self.var_live_beam, 4),
-            ("文件倍速(0=全速)", self.var_live_pace, 5),
-        ):
-            group = ttk.Frame(opt_row, style="Card.TFrame")
-            ttk.Label(group, text=f"{label}:", style="Muted.TLabel").pack(side=tk.LEFT)
-            ttk.Entry(group, textvariable=variable, width=width).pack(
-                side=tk.LEFT, padx=(self._s(5), 0)
-            )
-            opt_row.add(group)
-
-        tip_group = ttk.Frame(opt_row, style="Card.TFrame")
-        ttk.Label(
-            tip_group,
-            text="术语表 / 参考资料复用 Batch 页设置",
-            style="Muted.TLabel",
-        ).pack(side=tk.LEFT)
-        opt_row.add(tip_group)
-
-        gpu_row = FlowFrame(src_card, style="Card.TFrame", scale=self.ui_scale, gap_x=14, gap_y=7)
-        gpu_row.pack(fill=tk.X, pady=(self._s(8), 0))
-        gpu_row.add(ttk.Label(gpu_row, text="GPU 加速:", style="Muted.TLabel"))
-        gpu_row.add(
-            BlockCheckbutton(
-                gpu_row,
-                text="ASR (Whisper) 使用 GPU",
-                variable=self.var_live_asr_gpu,
-                scale=self.ui_scale,
-            )
-        )
-        gpu_row.add(
-            BlockCheckbutton(
-                gpu_row,
-                text="翻译 LLM (Ollama) 使用 GPU",
-                variable=self.var_live_llm_gpu,
-                scale=self.ui_scale,
-            )
-        )
-        gpu_state = ttk.Frame(gpu_row, style="Card.TFrame")
-        ttk.Label(gpu_state, text="实际运行:", style="Muted.TLabel").pack(side=tk.LEFT)
-        self.lbl_live_gpu = ttk.Label(
-            gpu_state,
-            textvariable=self.var_live_gpu_status,
-            style="CardTitle.TLabel",
-            foreground=PALETTE["muted"],
-        )
-        self.lbl_live_gpu.pack(side=tk.LEFT, padx=(self._s(5), 0))
-        gpu_row.add(gpu_state)
 
         # 2. 控制栏与实时指标
         ctrl_card = self._make_card(parent, padding=(14, 8))
@@ -1476,6 +1551,14 @@ class RadioConsoleApp(tk.Tk):
                 command=self.open_live_srt,
             )
         )
+        control_flow.add(
+            ttk.Button(
+                control_flow,
+                text="导出字幕...",
+                style="Secondary.TButton",
+                command=self.export_live_srt,
+            )
+        )
 
         # 3. 实时双语字幕主面板 + 底部精简状态日志
         sub_card = self._make_card(parent, title="实时双语字幕（[临时] 仅预览，[定稿] 自动送入快速翻译）", padding=(14, 10))
@@ -1527,27 +1610,191 @@ class RadioConsoleApp(tk.Tk):
         self.live_log.pack(fill=tk.X)
 
     def _build_batch_tab(self, parent: ttk.Frame) -> None:
-        # 1. 音视频与辅助文件路径
-        path_card = self._make_card(parent, title="音视频与辅助文件", padding=(14, 10))
+        # 1. 音视频文件路径
+        path_card = self._make_card(parent, title="音视频文件", padding=(14, 10))
         path_card.master.pack(fill=tk.X, pady=(0, self._s(10)))
 
         grid_frame = ttk.Frame(path_card, style="Card.TFrame")
         grid_frame.pack(fill=tk.X)
         self._add_file_row(grid_frame, 0, "音频/视频文件*", self.var_audio,
                            [("音视频文件", "*.mp3 *.wav *.aac *.m4a *.mp4 *.mkv *.flac"), ("所有文件", "*.*")])
-        self._add_file_row(grid_frame, 1, "术语表 (JSON)", self.var_terms,
-                           [("JSON 文件", "*.json"), ("所有文件", "*.*")])
-        self._add_file_row(grid_frame, 2, "背景参考 (MD)", self.var_ref,
-                           [("Markdown", "*.md"), ("所有文件", "*.*")])
-        self._add_file_row(grid_frame, 3, "校对提示词 (MD)", self.var_prompt,
-                           [("Markdown", "*.md"), ("所有文件", "*.*")])
-        self._add_file_row(grid_frame, 4, "歌词参考 (LRC)", self.var_lyrics,
-                           [("LRC 歌词", "*.lrc"), ("所有文件", "*.*")])
         grid_frame.columnconfigure(1, weight=1)
 
-        # 2. 运行参数
-        cfg_card = self._make_card(parent, title="批处理配置与运行参数（从 .env 读取）", padding=(14, 10))
-        cfg_card.master.pack(fill=tk.X, pady=(0, self._s(10)))
+        # 2. 控制栏与进度
+        ctrl_card = self._make_card(parent, padding=(14, 8))
+        ctrl_card.master.pack(fill=tk.X, pady=(0, self._s(10)))
+        control_flow = FlowFrame(
+            ctrl_card,
+            style="Card.TFrame",
+            scale=self.ui_scale,
+            gap_x=10,
+            gap_y=8,
+        )
+        control_flow.pack(fill=tk.X)
+
+        self.btn_run = ttk.Button(
+            control_flow,
+            text="▶ 开始批处理 (run_all.ps1)",
+            style="Primary.TButton",
+            command=self.start_pipeline,
+        )
+        control_flow.add(self.btn_run)
+
+        self.btn_stop = ttk.Button(
+            control_flow,
+            text="■ 停止任务",
+            style="Danger.TButton",
+            command=self.stop_pipeline,
+            state=tk.DISABLED,
+        )
+        control_flow.add(self.btn_stop)
+
+        progress_group = ttk.Frame(control_flow, style="Card.TFrame")
+        ttk.Label(progress_group, text="当前进度:", style="Muted.TLabel").pack(
+            side=tk.LEFT, padx=(0, self._s(4))
+        )
+        ttk.Label(progress_group, textvariable=self.var_stage, style="CardTitle.TLabel").pack(
+            side=tk.LEFT, padx=(0, self._s(8))
+        )
+        self.progress = ttk.Progressbar(
+            progress_group,
+            mode="indeterminate",
+            length=self._s(180),
+            style="Modern.Horizontal.TProgressbar",
+        )
+        self.progress.pack(side=tk.LEFT)
+        control_flow.add(progress_group)
+
+        control_flow.add(
+            ttk.Button(
+                control_flow,
+                text="VS Code 打开双语字幕",
+                style="Secondary.TButton",
+                command=lambda: self.open_srt(".zh-ja.srt"),
+            )
+        )
+        control_flow.add(
+            ttk.Button(
+                control_flow,
+                text="打开罗马音字幕",
+                style="Secondary.TButton",
+                command=lambda: self.open_srt(".zh-ja-romaji.srt"),
+            )
+        )
+        control_flow.add(
+            ttk.Button(
+                control_flow,
+                text="打开字幕目录",
+                style="Secondary.TButton",
+                command=self.open_subtitles_dir,
+            )
+        )
+
+        # 4. 日志输出
+        log_card = self._make_card(parent, title="运行日志", padding=(12, 8))
+        log_card.master.pack(fill=tk.BOTH, expand=True)
+
+        self.log_text = scrolledtext.ScrolledText(
+            log_card,
+            height=11,
+            wrap=tk.WORD,
+            font=(MONO_FONT_FAMILY, 9),
+            bg=PALETTE["log_bg"],
+            fg=PALETTE["log_fg"],
+            relief="flat",
+            padx=self._s(10),
+            pady=self._s(7),
+            highlightthickness=0,
+            state=tk.DISABLED,
+        )
+        self.log_text.pack(fill=tk.BOTH, expand=True)
+
+    def _build_settings_tab(self, parent: ttk.Frame) -> None:
+        # 1. 实时翻译参数
+        live_cfg_card = self._make_card(parent, title="实时翻译参数", padding=(14, 10))
+        live_cfg_card.master.pack(fill=tk.X, pady=(0, self._s(10)))
+
+        opt_row = FlowFrame(live_cfg_card, style="Card.TFrame", scale=self.ui_scale, gap_x=18, gap_y=8)
+        opt_row.pack(fill=tk.X)
+
+        model_group = ttk.Frame(opt_row, style="Card.TFrame")
+        ttk.Label(model_group, text="快速翻译模型:", style="Card.TLabel").pack(side=tk.LEFT)
+        self.live_model_combo = ttk.Combobox(
+            model_group,
+            textvariable=self.var_hy_model_fast,
+            width=30,
+        )
+        self.live_model_combo.pack(side=tk.LEFT, padx=(self._s(5), self._s(6)))
+        ttk.Button(
+            model_group,
+            text="刷新本机模型",
+            style="Secondary.TButton",
+            command=self.refresh_ollama_models,
+        ).pack(side=tk.LEFT)
+        opt_row.add(model_group)
+
+        for label, variable, width in (
+            ("窗口(秒)", self.var_live_window, 5),
+            ("重叠(秒)", self.var_live_overlap, 5),
+            ("Beam", self.var_live_beam, 4),
+            ("文件倍速(0=全速)", self.var_live_pace, 5),
+        ):
+            group = ttk.Frame(opt_row, style="Card.TFrame")
+            ttk.Label(group, text=f"{label}:", style="Muted.TLabel").pack(side=tk.LEFT)
+            ttk.Entry(group, textvariable=variable, width=width).pack(
+                side=tk.LEFT, padx=(self._s(5), 0)
+            )
+            opt_row.add(group)
+
+        gpu_row = FlowFrame(live_cfg_card, style="Card.TFrame", scale=self.ui_scale, gap_x=14, gap_y=7)
+        gpu_row.pack(fill=tk.X, pady=(self._s(8), 0))
+        gpu_row.add(ttk.Label(gpu_row, text="GPU 加速:", style="Muted.TLabel"))
+        gpu_row.add(
+            BlockCheckbutton(
+                gpu_row,
+                text="ASR (Whisper) 使用 GPU",
+                variable=self.var_live_asr_gpu,
+                scale=self.ui_scale,
+            )
+        )
+        gpu_row.add(
+            BlockCheckbutton(
+                gpu_row,
+                text="翻译 LLM (Ollama) 使用 GPU",
+                variable=self.var_live_llm_gpu,
+                scale=self.ui_scale,
+            )
+        )
+        gpu_state = ttk.Frame(gpu_row, style="Card.TFrame")
+        ttk.Label(gpu_state, text="实际运行:", style="Muted.TLabel").pack(side=tk.LEFT)
+        self.lbl_live_gpu = ttk.Label(
+            gpu_state,
+            textvariable=self.var_live_gpu_status,
+            style="CardTitle.TLabel",
+            foreground=PALETTE["muted"],
+        )
+        self.lbl_live_gpu.pack(side=tk.LEFT, padx=(self._s(5), 0))
+        gpu_row.add(gpu_state)
+
+        # 2. 辅助文件路径（实时与批处理共用）
+        aux_card = self._make_card(parent, title="辅助文件（实时翻译与批处理共用）", padding=(14, 10))
+        aux_card.master.pack(fill=tk.X, pady=(0, self._s(10)))
+
+        aux_grid = ttk.Frame(aux_card, style="Card.TFrame")
+        aux_grid.pack(fill=tk.X)
+        self._add_file_row(aux_grid, 0, "术语表 (JSON)", self.var_terms,
+                           [("JSON 文件", "*.json"), ("所有文件", "*.*")])
+        self._add_file_row(aux_grid, 1, "背景参考 (MD)", self.var_ref,
+                           [("Markdown", "*.md"), ("所有文件", "*.*")])
+        self._add_file_row(aux_grid, 2, "校对提示词 (MD)", self.var_prompt,
+                           [("Markdown", "*.md"), ("所有文件", "*.*")])
+        self._add_file_row(aux_grid, 3, "歌词参考 (LRC)", self.var_lyrics,
+                           [("LRC 歌词", "*.lrc"), ("所有文件", "*.*")])
+        aux_grid.columnconfigure(1, weight=1)
+
+        # 3. 批处理配置与运行参数
+        cfg_card = self._make_card(parent, title="批处理配置与运行参数", padding=(14, 10))
+        cfg_card.master.pack(fill=tk.X)
         cfg_flow = FlowFrame(cfg_card, style="Card.TFrame", scale=self.ui_scale, gap_x=18, gap_y=9)
         cfg_flow.pack(fill=tk.X)
 
@@ -1620,103 +1867,14 @@ class RadioConsoleApp(tk.Tk):
         cfg_flow.add(ollama_group)
 
         model_group = ttk.Frame(cfg_flow, style="Card.TFrame")
-        ttk.Label(model_group, text="批处理初译模型:", style="Muted.TLabel").pack(side=tk.LEFT)
-        ttk.Label(
+        ttk.Label(model_group, text="批处理初译模型:", style="Card.TLabel").pack(side=tk.LEFT)
+        self.batch_model_combo = ttk.Combobox(
             model_group,
             textvariable=self.var_hy_model,
-            style="CardTitle.TLabel",
-            foreground=PALETTE["accent"],
-        ).pack(side=tk.LEFT, padx=(self._s(5), 0))
+            width=32,
+        )
+        self.batch_model_combo.pack(side=tk.LEFT, padx=(self._s(5), 0))
         cfg_flow.add(model_group)
-
-        # 3. 控制栏与进度
-        ctrl_card = self._make_card(parent, padding=(14, 8))
-        ctrl_card.master.pack(fill=tk.X, pady=(0, self._s(10)))
-        control_flow = FlowFrame(
-            ctrl_card,
-            style="Card.TFrame",
-            scale=self.ui_scale,
-            gap_x=10,
-            gap_y=8,
-        )
-        control_flow.pack(fill=tk.X)
-
-        self.btn_run = ttk.Button(
-            control_flow,
-            text="▶ 开始批处理 (run_all.ps1)",
-            style="Primary.TButton",
-            command=self.start_pipeline,
-        )
-        control_flow.add(self.btn_run)
-
-        self.btn_stop = ttk.Button(
-            control_flow,
-            text="■ 停止任务",
-            style="Danger.TButton",
-            command=self.stop_pipeline,
-            state=tk.DISABLED,
-        )
-        control_flow.add(self.btn_stop)
-
-        progress_group = ttk.Frame(control_flow, style="Card.TFrame")
-        ttk.Label(progress_group, text="当前进度:", style="Muted.TLabel").pack(
-            side=tk.LEFT, padx=(0, self._s(4))
-        )
-        ttk.Label(progress_group, textvariable=self.var_stage, style="CardTitle.TLabel").pack(
-            side=tk.LEFT, padx=(0, self._s(8))
-        )
-        self.progress = ttk.Progressbar(
-            progress_group,
-            mode="indeterminate",
-            length=self._s(180),
-            style="Modern.Horizontal.TProgressbar",
-        )
-        self.progress.pack(side=tk.LEFT)
-        control_flow.add(progress_group)
-
-        control_flow.add(
-            ttk.Button(
-                control_flow,
-                text="中文 SRT",
-                style="Secondary.TButton",
-                command=lambda: self.open_srt(".zh.srt"),
-            )
-        )
-        control_flow.add(
-            ttk.Button(
-                control_flow,
-                text="日文 SRT",
-                style="Secondary.TButton",
-                command=lambda: self.open_srt(".ja.srt"),
-            )
-        )
-        control_flow.add(
-            ttk.Button(
-                control_flow,
-                text="VS Code 打开双语字幕",
-                style="Secondary.TButton",
-                command=lambda: self.open_srt(".zh-ja.srt"),
-            )
-        )
-
-        # 4. 日志输出
-        log_card = self._make_card(parent, title="运行日志", padding=(12, 8))
-        log_card.master.pack(fill=tk.BOTH, expand=True)
-
-        self.log_text = scrolledtext.ScrolledText(
-            log_card,
-            height=11,
-            wrap=tk.WORD,
-            font=(MONO_FONT_FAMILY, 9),
-            bg=PALETTE["log_bg"],
-            fg=PALETTE["log_fg"],
-            relief="flat",
-            padx=self._s(10),
-            pady=self._s(7),
-            highlightthickness=0,
-            state=tk.DISABLED,
-        )
-        self.log_text.pack(fill=tk.BOTH, expand=True)
 
     def _add_file_row(self, parent: ttk.Frame, row: int, label: str,
                       var: tk.StringVar, filetypes: list[tuple[str, str]]) -> None:
@@ -1757,8 +1915,20 @@ class RadioConsoleApp(tk.Tk):
         if chosen:
             var.set(chosen)
 
+    def _on_live_mode_selected(self, _event: tk.Event | None = None) -> None:
+        selected_label = self.var_live_source_mode_label.get()
+        for val, label in self._LIVE_SOURCE_MODES:
+            if label == selected_label:
+                self.var_live_source_type.set(val)
+                break
+        self._on_live_source_type_change()
+
     def _on_live_source_type_change(self) -> None:
         kind = self.var_live_source_type.get()
+        for val, label in self._LIVE_SOURCE_MODES:
+            if val == kind:
+                self.var_live_source_mode_label.set(label)
+                break
         if kind == "file":
             self.btn_live_browse.configure(text="选择文件...", state=tk.NORMAL)
             self.live_source_combo.configure(values=[])
@@ -1952,10 +2122,6 @@ class RadioConsoleApp(tk.Tk):
         self.var_main_py.set(resolve_setting(self.dotenv, "MAIN_PYTHON", r"G:\Python\venv-whisper-radio\Scripts\python.exe"))
         self.var_qwen_py.set(resolve_setting(self.dotenv, "QWEN_PYTHON", r"G:\Python\venv-qwen-asr\Scripts\python.exe"))
         self.var_ollama_host.set(resolve_setting(self.dotenv, "OLLAMA_HOST_URL", "http://127.0.0.1:11434"))
-        hy_model = resolve_setting(self.dotenv, "HY_MT_MODEL", "hy-mt1.5:7b")
-        hy_fast = resolve_setting(self.dotenv, "HY_MT_MODEL_FAST", hy_model)
-        self.var_hy_model.set(hy_model)
-        self.var_hy_model_fast.set(hy_fast)
         self.var_backend.set(resolve_setting(self.dotenv, "ASR_BACKEND", "whisper"))
         self.var_thinking.set(resolve_setting(self.dotenv, "PROOFREAD_THINKING", "auto"))
         self.var_diarize.set(resolve_setting(self.dotenv, "DIARIZE_SPEAKERS", "0") == "1")
@@ -1968,6 +2134,15 @@ class RadioConsoleApp(tk.Tk):
         self.var_deepseek_key_state.set("已配置" if has_key else "未配置")
         self._on_live_source_type_change()
         self.check_services()
+
+    def refresh_ollama_models(self) -> None:
+        ollama_host = self.var_ollama_host.get().rstrip("/")
+
+        def worker() -> None:
+            models = fetch_ollama_models(ollama_host)
+            self.log_queue.put(("ollama_models", models))
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def check_services(self) -> None:
         main_py = self.var_main_py.get()
@@ -1985,6 +2160,7 @@ class RadioConsoleApp(tk.Tk):
                     ollama_ok = resp.status == 200
             except (urllib.error.URLError, TimeoutError, ValueError):
                 ollama_ok = False
+            models = fetch_ollama_models(ollama_host)
 
             self.log_queue.put(("status", {
                 "main": ("就绪" if main_ok else "缺失", main_ok),
@@ -1993,6 +2169,7 @@ class RadioConsoleApp(tk.Tk):
                 "ollama": ("运行中" if ollama_ok else "未运行(可自启)", "ok" if ollama_ok else "warn"),
                 "deepseek": ("已配置" if has_key else "未配置", has_key),
             }))
+            self.log_queue.put(("ollama_models", models))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -2027,6 +2204,8 @@ class RadioConsoleApp(tk.Tk):
             "--ollama-num-gpu", "99" if self.var_live_llm_gpu.get() else "0",
             "--emit-events",
         ]
+        if self.var_hy_model_fast.get().strip():
+            cmd += ["--ollama-model", self.var_hy_model_fast.get().strip()]
         if self.var_terms.get().strip():
             cmd += ["--terms-file", self.var_terms.get().strip()]
         if self.var_ref.get().strip():
@@ -2034,6 +2213,7 @@ class RadioConsoleApp(tk.Tk):
 
         self.clear_live_subtitles()
         self.live_saved_paths.clear()
+        self._live_kept = False
         self._live_gpu_parts = {"asr": "-", "llm": "-"}
         self._update_gpu_status()
         self.var_live_status.set("启动中...")
@@ -2106,11 +2286,17 @@ class RadioConsoleApp(tk.Tk):
         except Exception as exc:
             self.append_live_log(f"[停止失败: {exc}]\n")
 
+    def _mark_live_kept(self) -> None:
+        self._live_kept = True
+        for path in self.live_saved_paths.values():
+            self._unkept_live_files.discard(path)
+
     def open_live_srt(self) -> None:
         target = self.live_saved_paths.get("bilingual") or self.live_saved_paths.get("ja")
         if not target or not Path(target).is_file():
             messagebox.showinfo("未生成字幕", "当前实时会话尚未生成 SRT 文件。")
             return
+        self._mark_live_kept()
         code_cmd = shutil.which("code")
         if code_cmd:
             subprocess.Popen([code_cmd, target],
@@ -2118,17 +2304,83 @@ class RadioConsoleApp(tk.Tk):
         else:
             os.startfile(target)  # type: ignore[attr-defined]
 
+    def export_live_srt(self) -> None:
+        target = self.live_saved_paths.get("bilingual") or self.live_saved_paths.get("json")
+        if not target or not Path(target).is_file():
+            messagebox.showinfo("未生成字幕", "当前实时会话尚未生成可导出的字幕文件。")
+            return
+        src = Path(target)
+        dest = filedialog.asksaveasfilename(
+            initialdir=str(ROOT),
+            initialfile=src.name,
+            defaultextension=".srt",
+            filetypes=[("SRT 字幕", "*.srt"), ("JSON 字幕", "*.json"), ("所有文件", "*.*")],
+        )
+        if not dest:
+            return
+        shutil.copy2(src, dest)
+        self._mark_live_kept()
+        self.append_live_log(f"[已导出] {dest}\n")
+
     def open_live_json(self) -> None:
         target = self.live_saved_paths.get("json")
         if not target or not Path(target).is_file():
             messagebox.showinfo("未生成 JSON", "当前实时会话尚未生成 JSON 文件。")
             return
+        self._mark_live_kept()
         code_cmd = shutil.which("code")
         if code_cmd:
             subprocess.Popen([code_cmd, target],
                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         else:
             os.startfile(target)  # type: ignore[attr-defined]
+
+    def _on_app_close(self) -> None:
+        if self.live_process is not None or self.process is not None:
+            if not messagebox.askyesno(
+                "确认关闭",
+                "当前仍有任务正在运行，确认停止任务并关闭窗口吗？",
+                default=messagebox.NO,
+            ):
+                return
+            if self.live_process is not None:
+                self.stop_live()
+                if self.live_worker is not None:
+                    self.live_worker.join(timeout=2.0)
+            if self.process is not None:
+                self.stop_pipeline()
+                if self.worker is not None:
+                    self.worker.join(timeout=2.0)
+
+        unkept = [Path(p) for p in sorted(self._unkept_live_files) if Path(p).is_file()]
+        if unkept:
+            preview = "\n".join(p.name for p in unkept[:8])
+            if len(unkept) > 8:
+                preview += f"\n... 共 {len(unkept)} 个文件"
+            answer = messagebox.askyesnocancel(
+                "清理未导出的实时翻译文件",
+                "以下实时翻译文件尚未导出或打开：\n\n"
+                f"{preview}\n\n"
+                "关闭窗口时是否删除这些临时实时翻译文件？\n"
+                "• 是：删除并关闭\n"
+                "• 否：保留在 work\\live 并关闭\n"
+                "• 取消：返回控制台",
+                default=messagebox.YES,
+            )
+            if answer is None:
+                return
+            if answer:
+                for p in unkept:
+                    try:
+                        p.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                self._unkept_live_files.clear()
+
+        if self.overlay is not None:
+            self.overlay.close()
+            self.overlay = None
+        self.destroy()
 
     def start_pipeline(self) -> None:
         if self.process is not None:
@@ -2177,6 +2429,8 @@ class RadioConsoleApp(tk.Tk):
         def run_worker() -> None:
             env = os.environ.copy()
             env["PYTHONIOENCODING"] = "utf-8"
+            if self.var_hy_model.get().strip():
+                env["HY_MT_MODEL"] = self.var_hy_model.get().strip()
             try:
                 proc = subprocess.Popen(
                     cmd,
@@ -2215,6 +2469,10 @@ class RadioConsoleApp(tk.Tk):
         except Exception as exc:
             self.append_log(f"\n[终止失败: {exc}]\n")
 
+    def open_subtitles_dir(self) -> None:
+        WORK_SUBTITLES_DIR.mkdir(parents=True, exist_ok=True)
+        os.startfile(str(WORK_SUBTITLES_DIR))  # type: ignore[attr-defined]
+
     def open_srt(self, suffix: str) -> None:
         audio = self.var_audio.get().strip()
         if not audio:
@@ -2222,7 +2480,9 @@ class RadioConsoleApp(tk.Tk):
             return
         stem = Path(audio).stem
         candidates = [
+            WORK_SUBTITLES_DIR / f"{stem}{suffix}",
             WORK_DIR / f"{stem}{suffix}",
+            WORK_TEMP_DIR / f"{stem}{suffix}",
             Path(audio).with_name(f"{stem}{suffix}"),
         ]
         target = next((p for p in candidates if p.is_file()), None)
@@ -2283,10 +2543,10 @@ class RadioConsoleApp(tk.Tk):
                 cue["ja"] = str(payload["ja"])
             cue["zh"] = zh
             cue["status"] = "translated" if etype == "translation" else "translating"
-            self._render_live_translation(cue_id, zh)
-            if self.overlay is not None:
-                self.overlay.apply_event(payload)
             if etype == "translation":
+                self._render_live_translation(cue_id, zh)
+                if self.overlay is not None:
+                    self.overlay.apply_event(payload)
                 first_ms = payload.get("first_token_ms")
                 latency_ms = payload.get("latency_ms")
                 if first_ms is not None:
@@ -2324,6 +2584,9 @@ class RadioConsoleApp(tk.Tk):
                 k: v for k, v in payload.items()
                 if k in ("ja", "zh", "bilingual", "json")
             }
+            if not self._live_kept:
+                for path in self.live_saved_paths.values():
+                    self._unkept_live_files.add(path)
         elif etype == "error":
             self.append_live_log(f"[错误] {payload.get('message', '')}\n")
 
@@ -2339,12 +2602,52 @@ class RadioConsoleApp(tk.Tk):
                         "ollama": self.var_status_ollama,
                         "deepseek": self.var_status_deepseek,
                     }
+                    has_error = False
+                    has_warn = False
                     for key, var in mapping.items():
                         text, state = payload[key]
                         var.set(text)
                         lbl = self.status_labels.get(key)
                         if lbl is not None:
                             self._style_status_pill(lbl, state)
+                        if state == "warn":
+                            has_warn = True
+                        elif not bool(state):
+                            has_error = True
+                    if has_error:
+                        dot_color = PALETTE["danger"]
+                        summary = "环境异常"
+                    elif has_warn:
+                        dot_color = PALETTE["warning"]
+                        summary = "部分警告"
+                    else:
+                        dot_color = PALETTE["success"]
+                        summary = "环境就绪"
+                    self.status_dot_canvas.itemconfigure(self._status_dot_id, fill=dot_color)
+                    self.var_status_summary.set(summary)
+                    self.status_summary_label.configure(fg=dot_color)
+                elif kind == "ollama_models" and isinstance(payload, list):
+                    self._ollama_models = payload
+                    self.live_model_combo.configure(values=payload)
+                    self.batch_model_combo.configure(values=payload)
+                    if payload:
+                        cur_fast = self.var_hy_model_fast.get().strip()
+                        if cur_fast not in payload:
+                            self.var_hy_model_fast.set(
+                                pick_preferred_model(payload, ("1.8b", "fast", "hy-mt"))
+                            )
+                        cur_batch = self.var_hy_model.get().strip()
+                        if cur_batch not in payload:
+                            self.var_hy_model.set(
+                                pick_preferred_model(payload, ("7b", "hy-mt2", "hy-mt"))
+                            )
+                    else:
+                        if not self.var_hy_model.get().strip():
+                            self.var_hy_model.set(resolve_setting(self.dotenv, "HY_MT_MODEL", "hy-mt1.5:7b"))
+                        if not self.var_hy_model_fast.get().strip():
+                            self.var_hy_model_fast.set(
+                                resolve_setting(self.dotenv, "HY_MT_MODEL_FAST", self.var_hy_model.get())
+                            )
                 elif kind == "devices" and isinstance(payload, list):
                     self.live_source_combo.configure(values=payload)
                     if payload and not self.var_live_source.get().strip():
